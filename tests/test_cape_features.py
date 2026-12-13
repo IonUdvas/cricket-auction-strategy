@@ -16,10 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from input_creation_2.cape_features import players as P  # noqa: E402
 from input_creation_2.cape_features import venues as V  # noqa: E402
-from input_creation_2.cape_features.features import (  # noqa: E402
-    build_cape_features, feature_columns, cape_config, home_weights,
-)
-from input_creation_2.cape_features.identity_bridge import bridge  # noqa: E402
+from input_creation_2.cape_features import venue_model as VM  # noqa: E402
 from input_creation_2.cape_features.snapshots import (  # noqa: E402
     build_snapshot, venue_key_map,
 )
@@ -55,9 +52,9 @@ def synthetic_deliveries(n_matches=60, seed=0, start="2016-01-01"):
                 for ball in range(1, 7):
                     if wk >= 10:
                         break
-                    spin_help = 0.4 if (ground.startswith("Eden") and "spin" in btype[bowler].lower()) else 0.0
+                    spin_help = 1.0 if (ground.startswith("Eden") and "spin" in btype[bowler].lower()) else 0.0
                     runs = int(rng.choice([0, 1, 2, 4, 6], p=[0.38, 0.35, 0.08, 0.13, 0.06]))
-                    out = rng.random() < (0.045 + 0.03 * spin_help)
+                    out = rng.random() < (0.045 + 0.08 * spin_help)
                     rows.append({
                         "match_uid": f"m{m}", "innings": inn, "over": over, "ball": ball,
                         "match_date": date, "batsman": order[min(striker, 10)], "bowler": bowler,
@@ -66,7 +63,7 @@ def synthetic_deliveries(n_matches=60, seed=0, start="2016-01-01"):
                         "is_wicket": bool(out), "wickets_fallen": wk, "phase": _phase(over),
                         "bowler_type_grp": btype[bowler], "ground": ground,
                         "competition": "Indian Premier League", "batting_team": bat,
-                        "bowling_team": bowl, "batsman_hand": "Right", "bowler_hand": "Right",
+                        "bowling_team": bowl, "batsman_hand": "Left" if order[min(striker, 10)].endswith(("1", "3", "5")) else "Right", "bowler_hand": "Right",
                     })
                     if out:
                         wk += 1
@@ -77,24 +74,6 @@ def synthetic_deliveries(n_matches=60, seed=0, start="2016-01-01"):
 @pytest.fixture(scope="module")
 def deliveries():
     return synthetic_deliveries()
-
-
-def auction_frame(year, date, players):
-    rows = []
-    for i, p in enumerate(players):
-        buyer = list(TEAMS)[i % 3] if i % 2 == 0 else None
-        for t in TEAMS:
-            rows.append({"playerId": 100 + i, "playerName": p, "team": t,
-                         "auction_order": i + 1, "winner": t == buyer,
-                         "auction_year": year, "auction_date": pd.Timestamp(date)})
-    rows.append({"playerId": 999, "playerName": "Unknown Debutant", "team": "MI",
-                 "auction_order": len(players) + 1, "winner": False,
-                 "auction_year": year, "auction_date": pd.Timestamp(date)})
-    return pd.DataFrame(rows)
-
-
-SMALL = {"enabled": True, "venue_min_balls": 200, "profile_min_balls": 30,
-         "n_clusters": 3, "substitute_quantile": 0.3, "cache_dir": None}
 
 
 def test_venue_key_map_merges_renamed_ground_to_current_name():
@@ -131,16 +110,6 @@ def test_venue_fit_math():
     assert f2.loc["y", "fit"] == pytest.approx(-0.1)
 
 
-def test_home_weights_spells_and_alternatives():
-    table = {"DC": [{"from": 2018, "to": 2023, "grounds": {"arun jaitley|feroz shah kotla": 1}},
-                    {"from": 2024, "grounds": {"arun jaitley|feroz shah kotla": 5, "aca-vdca": 2}}]}
-    venues = ["Feroz Shah Kotla, Delhi", "Dr. Y.S. Rajasekhara Reddy ACA-VDCA Cricket Stadium"]
-    assert home_weights(table, "DC", 2019, venues) == {"Feroz Shah Kotla, Delhi": 1.0}
-    w = home_weights(table, "DC", 2025, venues)
-    assert w["Feroz Shah Kotla, Delhi"] == pytest.approx(5 / 7)
-    assert home_weights(table, "XX", 2025, venues) == {}
-
-
 def test_gaussian_mixture_separates_obvious_groups():
     rng = np.random.default_rng(0)
     z = np.vstack([rng.normal(-4, 1, (50, 2)), rng.normal(4, 1, (50, 2))])
@@ -149,71 +118,11 @@ def test_gaussian_mixture_separates_obvious_groups():
     assert len(set(lab[:50])) == 1 and len(set(lab[50:])) == 1 and lab[0] != lab[-1]
 
 
-def test_identity_bridge_matches_by_match_lines(deliveries):
-    # Cricsheet-shaped copy with ids and different spellings.
-    d = deliveries
-    pid = {n: f"id_{i}" for i, n in enumerate(sorted(set(d["batsman"]) | set(d["bowler"])))}
-    cs = pd.DataFrame({"match_date": d["match_date"], "striker_id": d["batsman"].map(pid),
-                       "bowler_id": d["bowler"].map(pid), "runs_batter": d["runs_off_bat"],
-                       "is_wicket": d["is_wicket"], "is_wide": False, "is_super_over": False})
-    out = bridge(d, cs, list(pid.values()))
-    got = out.set_index("person_id")
-    matched = got[got["status"] == "matched"]
-    assert len(matched) >= 0.9 * len(pid)
-    inv = {v: k for k, v in pid.items()}
-    assert all(matched.loc[i, "cape_name"] == inv[i] for i in matched.index)
-
-
-def test_feature_columns_fixed_and_finite(deliveries):
-    players = sorted(set(deliveries["batsman"]))[:12]
-    fr = auction_frame(2019, "2018-12-18", players)
-    F, cols, rep = build_cape_features(fr, deliveries, SMALL, verbose=False)
-    expected = feature_columns(cape_config(SMALL))
-    assert cols == expected
-    assert list(F.columns) == expected["player"] + expected["auction_state"] + expected["team_state"]
-    assert len(F) == len(fr) and np.isfinite(F.to_numpy()).all()
-    unknown = F[fr["playerId"] == 999].iloc[0]
-    assert unknown["cape_is_missing"] == 1.0 and unknown["cape_bat_subs_is_missing"] == 1.0
-    assert rep["unmatched"] == 1
-
-
-def test_features_are_leak_free(deliveries):
-    """Deleting every match on/after the auction date changes nothing."""
-    date = "2018-12-18"
-    players = sorted(set(deliveries["batsman"]))[:12]
-    fr = auction_frame(2019, date, players)
-    full, *_ = build_cape_features(fr, deliveries, SMALL, verbose=False)
-    past = deliveries[deliveries["match_date"] < pd.Timestamp(date)]
-    trimmed, *_ = build_cape_features(fr, past, SMALL, verbose=False)
-    pd.testing.assert_frame_equal(full, trimmed)
-
-
 def test_snapshot_ignores_future_matches(deliveries):
     s = build_snapshot(deliveries, "2018-06-01", keep_balls=True)
     assert s.balls["match_date"].max() < pd.Timestamp("2018-06-01")
     # renamed ground merged in the profile key
     assert "Feroz Shah Kotla, Delhi" in set(s.balls["ground"])
-
-
-def test_attach_extends_attrs_on_both_splits(deliveries, tmp_path):
-    from src.training import attach_cape_features
-    players = sorted(set(deliveries["batsman"]))[:10]
-    tr = auction_frame(2019, "2018-12-18", players)
-    va = auction_frame(2020, "2019-12-19", players)
-    for f in (tr, va):
-        f.attrs = {"player_feature_columns": ["a"], "auction_state_columns": ["b"],
-                   "team_state_columns": ["c"]}
-    cfg = dict(SMALL, cache_dir=str(tmp_path))
-    tr2, va2 = attach_cape_features(tr, va, cfg, cape_df=deliveries)
-    cols = feature_columns(cape_config(cfg))
-    for f in (tr2, va2):
-        assert f.attrs["player_feature_columns"] == ["a"] + cols["player"]
-        assert f.attrs["auction_state_columns"] == ["b"] + cols["auction_state"]
-        assert f.attrs["team_state_columns"] == ["c"] + cols["team_state"]
-        assert set(cols["player"]) <= set(f.columns)
-    assert len(tr2) == len(tr) and len(va2) == len(va)
-    # the per-auction cache was written and is reused
-    assert len(list(tmp_path.iterdir())) == 2
 
 
 def test_player_venue_scores_and_leaderboard():
@@ -242,11 +151,74 @@ def test_venue_profile_has_hand_and_archetype_blocks(deliveries):
     assert np.isfinite(prof.to_numpy()).all()
 
 
-def test_cluster_pooling_runs_end_to_end(deliveries):
-    players = sorted(set(deliveries["batsman"]))[:8]
-    fr = auction_frame(2019, "2018-12-18", players)
-    cfg = dict(SMALL, venue_pooling="cluster", venue_n_clusters=2)
-    F, cols, _ = build_cape_features(fr, deliveries, cfg, verbose=False)
-    assert np.isfinite(F.to_numpy()).all()
-    known = F[fr["playerId"] != 999]
-    assert (known["cape_venue_is_missing"] == 0).all()
+CFG = {"venue_min_balls": 200, "cluster_min_balls": 200, "n_clusters": 2}
+
+
+@pytest.fixture(scope="module")
+def snap(deliveries):
+    return build_snapshot(deliveries, "2019-06-01")
+
+
+@pytest.fixture(scope="module")
+def model(snap):
+    return VM.VenueImpactModel.from_balls(snap.balls, snap.cutoff, snap.venue_level, CFG,
+                                          fit_weights=False)
+
+
+def test_character_clusters_on_obvious_groups():
+    rng = np.random.default_rng(1)
+    idx = [f"v{i}" for i in range(12)]
+    char = pd.DataFrame({"spin_adv": np.r_[rng.normal(0.05, 0.002, 6), rng.normal(-0.05, 0.002, 6)],
+                         "seam_pp": rng.normal(0, 0.002, 12)}, index=idx)
+    nb = pd.Series(10000.0, index=idx)
+    nb["v11"] = 100.0  # not core: assigned to the nearest centre
+    labels, z, centres = VM.character_clusters(char, nb, k=2, min_balls=5000)
+    assert labels.loc["v0":"v5", "cluster"].nunique() == 1
+    assert labels.loc["v6":"v11", "cluster"].nunique() == 1
+    assert labels.loc["v0", "cluster"] != labels.loc["v6", "cluster"]
+    assert not labels.loc["v11", "core"] and labels.loc["v10", "core"]
+
+
+def test_spin_friendly_ground_is_detected(model):
+    # the synthetic data gives spinners extra wickets at Eden Gardens only
+    ch = model.character["spin_adv"]
+    assert ch.idxmax() == "Eden Gardens, Kolkata"
+    assert set(model.labels["cluster"]) <= {1, 2}
+
+
+def test_score_is_overall_plus_parts(model):
+    t = model.table("bowl")
+    assert len(t) and np.isfinite(t[["score", "overall", "type_effect", "personal"]].to_numpy()).all()
+    pd.testing.assert_series_equal(t["score"], t["overall"] + t["type_effect"] + t["personal"],
+                                   check_names=False)
+    # same cluster -> same score for a player
+    one = t[t["player"] == t["player"].iloc[0]]
+    assert (one.groupby("cluster")["score"].nunique() == 1).all()
+    lb = model.leaderboard("Eden Gardens, Kolkata", "bowl", top=3, min_balls=1)
+    assert len(lb) == 3 and lb["score"].is_monotonic_decreasing
+    sim = model.similar_venues("Eden Gardens, Kolkata", min_balls=0)
+    assert "Eden Gardens, Kolkata" not in sim.index
+
+
+def test_venue_model_is_leak_free(deliveries, model):
+    """Deleting every match on/after the cutoff changes nothing."""
+    past = deliveries[deliveries["match_date"] < pd.Timestamp("2019-06-01")]
+    s2 = build_snapshot(past, "2019-06-01")
+    m2 = VM.VenueImpactModel.from_balls(s2.balls, s2.cutoff, s2.venue_level, CFG, fit_weights=False)
+    for role in ("bat", "bowl"):
+        pd.testing.assert_frame_equal(model.table(role), m2.table(role))
+
+
+def test_calibration_returns_weights_in_range(snap):
+    r = VM.calibrate(snap.balls, "2018-01-01", snap.venue_level,
+                     CFG)
+    for role in ("bat", "bowl"):
+        assert 0.0 <= r[role]["lambda"] <= 1.0 and 0.0 <= r[role]["mu"] <= 1.0
+
+
+def test_save_and_load(model, tmp_path):
+    model.save(str(tmp_path))
+    m2 = VM.VenueImpactModel.load(str(tmp_path / f"venue_model_{model.cutoff}.pkl"))
+    pd.testing.assert_frame_equal(model.table("bat"), m2.table("bat"))
+    assert (tmp_path / f"venue_clusters_{model.cutoff}.csv").exists()
+

@@ -122,44 +122,6 @@ data:
   drop_role_leaky_columns: true
   max_role_cardinality: 24
 
-  # CAPE (RAE / Impact) features: as-of player ratings, home-venue fit and
-  # live substitutes. See input_creation_2/cape_features/features.py for
-  # every column. OFF by default so the baseline is unchanged; turn on per
-  # group and compare on the fixed-budget protocol (master notebook §11),
-  # never on a runner that early-stops on the report edition.
-  #
-  # Needs the private t20-men.parquet (data_sources.cape_deliveries_path,
-  # or CAPE_DELIVERIES). One CAPE fit per auction date, ~2 min each, cached
-  # under /kaggle/working/cape_snapshots.
-  cape:
-    enabled: false
-    player_ratings: true
-    venue_fit: true
-    substitutes: true
-    recent_years: 3          # the "recent" rating window
-    shrink_balls: 100        # rate = total / (balls + shrink_balls)
-    half_life_years: 3       # recency weight for venue and style profiles
-    venue_min_balls: 2000    # venues below this get no profile
-    # Pseudo-balls pulling home-venue fit to overall Impact/ball. 3000 =
-    # heavy, set by venue_transfer_check: on t20-men.parquet (split at
-    # 2022-01-01, ~3,300 player-venue pairs) similarity-pooled venue form
-    # did NOT predict later venue form better than overall form, and with
-    # less shrinkage it predicted worse.
-    venue_fit_kappa: 3000
-    # Pooling for the player x venue Impact score: "kernel" (similarity-
-    # weighted over all venues) or "cluster" (venues in the same Ward
-    # cluster). Kernel was no worse than cluster at every shrinkage level in
-    # venue_transfer_check; cluster was worse at 300 and 1000.
-    venue_pooling: kernel
-    venue_n_clusters: 8
-    # Venue profiles also describe how a venue treats each batter / bowler
-    # archetype (the style clusters), not only bowler type and batter hand.
-    venue_player_groups: true
-    profile_min_balls: 120   # players below this get no style profile
-    n_clusters: 8            # per role (bat / bowl)
-    substitute_quantile: 0.10  # "close" = within the closest 10% of pairs
-    competitions: null       # restrict ratings/profiles to these leagues
-
 training:
 
   # The ceiling, not the plan: early stopping is what ends the run.
