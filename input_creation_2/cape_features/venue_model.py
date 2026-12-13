@@ -202,7 +202,32 @@ DEFAULTS = {
     "shrink_balls": 100,         # overall rate = Impact / (balls + this)
     "kappa": 3000,               # personal venue record shrinkage (balls)
     "calibration_years": 4,      # lambda learned on a split this long before the cutoff
+    "era_years": None,           # e.g. 3: cluster each ground per 3-year period (None = whole
+                                 # history, recency-weighted; this predicts better, see README)
 }
+
+
+def era_of(dates, cutoff, years):
+    """Period index counted back from the cutoff: 0 = the last `years` years."""
+    days = (pd.Timestamp(cutoff) - pd.to_datetime(dates)).dt.days.to_numpy()
+    return np.floor_divide(np.maximum(days - 1, 0), int(round(365.25 * years)))
+
+
+def era_label(cutoff, k, years):
+    end = pd.Timestamp(cutoff) - pd.Timedelta(days=int(round(365.25 * years)) * k + 1)
+    start = end - pd.Timedelta(days=int(round(365.25 * years)) - 1)
+    return f"{start.strftime('%b %Y')}-{end.strftime('%b %Y')}"
+
+
+def with_eras(balls, cutoff, years):
+    """Copy of `balls` whose venue is "<ground> [<period>]", plus venue_base."""
+    b = balls.copy()
+    k = era_of(b["match_date"], cutoff, years)
+    labels = {e: era_label(cutoff, e, years) for e in np.unique(k)}
+    b["venue_base"] = b["venue"]
+    b["era"] = k
+    b["venue"] = b["venue"].astype(str) + " [" + pd.Series(k, index=b.index).map(labels) + "]"
+    return b
 
 
 class VenueImpactModel:
@@ -232,8 +257,22 @@ class VenueImpactModel:
     def from_balls(cls, balls, cutoff, venue_level=None, cfg=None, lam=None, mu=None,
                    fit_weights=True):
         cfg = {**DEFAULTS, **(cfg or {})}
-        prof = V.venue_profiles(balls, cutoff, venue_level, cfg["half_life_years"],
+        raw, raw_level = balls, venue_level
+        half_life = cfg["half_life_years"]
+        if cfg.get("era_years"):
+            balls = with_eras(balls, cutoff, cfg["era_years"])
+            if venue_level is not None:
+                base = balls.drop_duplicates("venue").set_index("venue")["venue_base"]
+                venue_level = base.map(venue_level)
+            half_life = None  # each period stands on its own
+        prof = V.venue_profiles(balls, cutoff, venue_level, half_life,
                                 cfg["venue_min_balls"], blocks=("bowl_type", "bat_hand"))
+        # periods with no typed bowlers (early seasons) carry no character
+        typed = prof.filter(like="imp_").abs().sum(axis=1) > 0
+        if not typed.all():
+            attrs = prof.attrs
+            prof = prof[typed]
+            prof.attrs = attrs
         nb = prof.attrs["n_balls"]
         char = venue_character(prof)
         labels, z, centres = character_clusters(char[list(cfg["cluster_traits"])], nb,
@@ -247,14 +286,20 @@ class VenueImpactModel:
         if lam is None or mu is None:
             if fit_weights:
                 split = pd.Timestamp(cutoff) - pd.Timedelta(days=int(365.25 * cfg["calibration_years"]))
-                calibration = calibrate(balls, split, venue_level, cfg)
+                calibration = calibrate(raw, split, raw_level, cfg)
                 lam = lam or {r: calibration[r]["lambda"] for r in ROLES}
                 mu = mu or {r: calibration[r]["mu"] for r in ROLES}
             else:
                 lam = lam or {r: 1.0 for r in ROLES}
                 mu = mu or {r: 1.0 for r in ROLES}
-        return cls(str(pd.Timestamp(cutoff).date()), cfg, prof, char, labels, z, centres, summary,
-                   cells, mixes, pv, ov, lam, mu, calibration)
+        m = cls(str(pd.Timestamp(cutoff).date()), cfg, prof, char, labels, z, centres, summary,
+                cells, mixes, pv, ov, lam, mu, calibration)
+        m.current = {}
+        if cfg.get("era_years"):
+            known = balls[balls["venue"].isin(labels.index)]
+            latest = known.sort_values("era").drop_duplicates("venue_base")
+            m.current = dict(zip(latest["venue_base"], latest["venue"]))
+        return m
 
     @classmethod
     def build(cls, cape_df, cutoff, cfg=None, verbose=True, **kw):
@@ -263,12 +308,27 @@ class VenueImpactModel:
         return cls.from_balls(snap.balls, snap.cutoff, snap.venue_level, cfg, **kw)
 
     # ---------------------------------------------------------------- query
+    def key(self, venue):
+        """Label key for a ground: an exact key, or the ground's latest
+        profiled period when the model is built per period."""
+        if venue in self.labels.index:
+            return venue
+        cur = getattr(self, "current", None) or {}
+        return cur.get(venue)
+
+    def periods(self, venue):
+        """Every period of a ground with its cluster (per-period models)."""
+        idx = [k for k in self.labels.index if k == venue or k.startswith(venue + " [")]
+        return self.labels.loc[idx].join(self.character)
+
     def cluster_of(self, venue):
-        return self.labels["cluster"].get(venue)
+        k = self.key(venue)
+        return None if k is None else self.labels["cluster"].get(k)
 
     def similar_venues(self, venue, top=10, min_balls=5000):
         """Grounds closest in character (same cluster first, then distance)."""
         nb = self.profile.attrs["n_balls"]
+        venue = self.key(venue)
         d = np.sqrt(((self.z - self.z.loc[venue]) ** 2).sum(axis=1)).drop(venue)
         d = d[nb.reindex(d.index).fillna(0) >= min_balls]
         same = self.labels["cluster"].reindex(d.index) == self.cluster_of(venue)
@@ -277,7 +337,7 @@ class VenueImpactModel:
 
     def table(self, role, venues=None, players=None, min_balls=1):
         """score for every (player, venue): long format with its parts."""
-        venues = list(self.labels.index if venues is None else venues)
+        venues = list(self.current_keys() if venues is None else venues)
         ov = self.overall[role]
         ov = ov[ov["Balls"] >= min_balls]
         if players is not None:
@@ -307,15 +367,20 @@ class VenueImpactModel:
             nb = res["Balls"].fillna(0.0).to_numpy(float)
             personal = mu * resid / (nb + self.cfg["kappa"])
             score = overall + lam * te + personal
-            out.append(pd.DataFrame({"player": players, "venue": v, "cluster": c,
+            out.append(pd.DataFrame({"player": players, "venue": v, "period": self.key(v), "cluster": c,
                                      "score": score, "overall": overall,
                                      "type_effect": lam * te, "personal": personal,
                                      "balls_in_cluster": nb, "career_balls": ov["Balls"].to_numpy()}))
-        cols = ["player", "venue", "cluster", "score", "overall", "type_effect", "personal",
+        cols = ["player", "venue", "period", "cluster", "score", "overall", "type_effect", "personal",
                 "balls_in_cluster", "career_balls"]
         t = pd.concat(out, ignore_index=True) if out else pd.DataFrame(columns=cols)
         t["score_vs_overall"] = t["score"] - t["overall"]
         return t
+
+    def current_keys(self):
+        """One key per ground: its latest period, or the ground itself."""
+        cur = getattr(self, "current", None)
+        return list(cur.keys()) if cur else list(self.labels.index)
 
     def score(self, player, venue, role):
         t = self.table(role, [venue], [player])
@@ -368,7 +433,7 @@ def evaluate(balls, split, venue_level=None, cfg=None, lam=None, mu=None, min_la
     for role in ROLES:
         lv = _player_venue(late, role)
         lv = lv[lv["Balls"] >= min_later_balls].reset_index()
-        lv = lv[lv["venue"].isin(m.labels.index) & lv["player"].isin(m.overall[role].index)]
+        lv = lv[lv["venue"].map(m.key).notna() & lv["player"].isin(m.overall[role].index)]
         if lv.empty:
             res[role] = {"pairs": 0, "lambda": 0.0, "mu": 0.0}
             continue
@@ -398,3 +463,25 @@ def calibrate(balls, split, venue_level=None, cfg=None):
     `balls`, so a model built for an auction is calibrated on pre-auction
     data."""
     return evaluate(balls, split, venue_level, cfg)
+
+
+def trait_stability(balls, split, cutoff, start=None, min_balls=5000, cfg=None):
+    """Does a ground keep its character?  Character from [start, split) vs
+    [split, cutoff), correlated across grounds with >= `min_balls` in both.
+    Near 0 means the trait is mostly noise at the ground level."""
+    cfg = {**DEFAULTS, **(cfg or {})}
+    split = pd.Timestamp(split)
+    early = balls[balls["match_date"] < split]
+    if start is not None:
+        early = early[early["match_date"] >= pd.Timestamp(start)]
+    late = balls[(balls["match_date"] >= split) & (balls["match_date"] < pd.Timestamp(cutoff))]
+    out = []
+    for part, cut in ((early, split), (late, cutoff)):
+        prof = V.venue_profiles(part, cut, None, cfg["half_life_years"], cfg["venue_min_balls"],
+                                blocks=("bowl_type", "bat_hand"))
+        out.append((venue_character(prof), prof.attrs["n_balls"]))
+    (a, na), (b, nb) = out
+    both = [v for v in a.index.intersection(b.index) if na.get(v, 0) >= min_balls and nb.get(v, 0) >= min_balls]
+    traits = [t for t in TRAITS if t != "level"]
+    return pd.DataFrame({"correlation": [a.loc[both, t].corr(b.loc[both, t]) for t in traits],
+                         "venues": len(both)}, index=pd.Index(traits, name="trait"))

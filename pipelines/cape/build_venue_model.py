@@ -28,11 +28,13 @@ ap.add_argument("cutoff")
 ap.add_argument("out_dir")
 ap.add_argument("--venues", nargs="*", default=None,
                 help="limit the long tables to these grounds (default: grounds with >= 5000 balls)")
+ap.add_argument("--era-years", type=float, default=None,
+                help="cluster each ground per period of this many years (default: whole history)")
 ap.add_argument("--min-balls", type=int, default=300, help="career balls for a player to be listed")
 a = ap.parse_args()
 
 df = load_cape_deliveries(a.data)
-m = VenueImpactModel.build(df, a.cutoff)
+m = VenueImpactModel.build(df, a.cutoff, cfg={"era_years": a.era_years})
 out = Path(a.out_dir)
 m.save(str(out))
 if m.calibration:
@@ -43,7 +45,7 @@ if m.calibration:
 venues = a.venues
 if venues is None:
     nb = m.profile.attrs["n_balls"]
-    venues = [v for v in m.labels.index if nb.get(v, 0) >= 5000]
+    venues = [v for v in m.current_keys() if nb.get(m.key(v), 0) >= 5000]
 for role in ("bat", "bowl"):
     t = m.table(role, venues, min_balls=a.min_balls)
     t.round(5).to_csv(out / f"player_venue_{role}_{m.cutoff}.csv", index=False)

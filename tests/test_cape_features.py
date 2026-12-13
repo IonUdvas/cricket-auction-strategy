@@ -222,3 +222,19 @@ def test_save_and_load(model, tmp_path):
     pd.testing.assert_frame_equal(model.table("bat"), m2.table("bat"))
     assert (tmp_path / f"venue_clusters_{model.cutoff}.csv").exists()
 
+
+
+def test_period_model_splits_grounds_and_resolves_latest(snap):
+    m = VM.VenueImpactModel.from_balls(snap.balls, snap.cutoff, snap.venue_level,
+                                       {**CFG, "era_years": 1}, fit_weights=False)
+    assert any("[" in k for k in m.labels.index)
+    k = m.key("Eden Gardens, Kolkata")
+    assert k.startswith("Eden Gardens, Kolkata [") and k.endswith("2018]")
+    assert len(m.periods("Eden Gardens, Kolkata")) >= 2
+    t = m.table("bat")
+    assert set(t["venue"]) <= set(m.current) and np.isfinite(t["score"]).all()
+
+
+def test_trait_stability_shape(snap):
+    st = VM.trait_stability(snap.balls, "2017-01-01", snap.cutoff, min_balls=100, cfg=CFG)
+    assert "spin_adv" in st.index and (st["venues"] >= 2).all()
