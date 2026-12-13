@@ -542,6 +542,23 @@ def cricsheet_sources(required=True):
     return []
 
 
+def cape_deliveries_path(required=False):
+    """
+    The CAPE men's ball-by-ball file (`t20-men.parquet`) that the RAE / Impact
+    engine in `cape/` is fitted on.  Optional: only data.cape.enabled needs it.
+
+    It merges public Cricsheet data with a PRIVATE ball-tracking collection, so
+    it lives in a private Kaggle dataset of its own and never in this repo.
+    `CAPE_DELIVERIES` overrides the search.
+    """
+    env = os.environ.get("CAPE_DELIVERIES")
+    if env:
+        if os.path.isfile(env):
+            return env
+        raise DataNotFound(f"CAPE_DELIVERIES={env} does not exist")
+    return find_file("t20-men.parquet", required=required)
+
+
 def hawkeye_dir(required=False):
     """The IPL 2026 Hawkeye ball-tracking feed.  Optional; nothing reads it yet."""
     return find_dir("hawkeye_ipl2026", required=required, dataset="hawkeye")

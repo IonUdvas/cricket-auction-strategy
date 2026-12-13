@@ -75,6 +75,10 @@ data/
 
 # Not data: the only config the repo is allowed to carry.
 !configs/*.yaml
+# Not data either: the CAPE engine's reviewed name and venue merge tables,
+# read by cape/names.py and cape/venues.py from inside the package.
+!cape/data/
+!cape/data/*.csv
 
 # Leftover patch and diff artefacts -- the thing that started all this.
 *.patch

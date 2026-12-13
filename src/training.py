@@ -865,7 +865,81 @@ def prepare_holdout_data(
             list(frame.attrs["player_feature_columns"]) + demo_columns
         )
 
+    ################################################################
+    # CAPE (RAE / Impact) features: as-of ratings, home-venue fit and
+    # live substitutes. Off unless data.cape.enabled. Built on the
+    # train+val union for the same reason as the blocks above (one
+    # identity map, one column set), and leak-free by construction:
+    # every number for an auction comes from a CAPE fit on matches
+    # strictly before that auction's date.
+    ################################################################
+
+    cape_cfg = data_cfg.get("cape") or {}
+    if cape_cfg.get("enabled"):
+        train_df, val_df = attach_cape_features(
+            train_df, val_df, cape_cfg, feature_context, bbb_dir,
+        )
+
     return train_df, val_df, encoder_manager, role_columns
+
+
+def attach_cape_features(train_df, val_df, cape_cfg, feature_context=None,
+                         bbb_dir=None, cape_df=None):
+    """Append the CAPE blocks to both splits and extend their attrs.
+
+    `cape_df` (the prepared t20-men frame) is loaded through data_sources
+    when not given. The CAPE-name -> Cricsheet person_id bridge is built
+    from bbb_dir/deliveries.parquet when both it and a feature context
+    (for playerId -> person_id) are available; otherwise players are
+    matched by exact name only, and the report says how many that missed."""
+    from input_creation_2.cape_features.features import build_cape_features, cape_config
+    from input_creation_2.cape_features.identity_bridge import bridge
+    from input_creation_2.cape_features.snapshots import load_cape_deliveries
+
+    cfg = cape_config(cape_cfg)
+    if cfg.get("cache_dir") is None:
+        cfg["cache_dir"] = ds.output_dir("cape_snapshots")
+    if cape_df is None:
+        cape_df = load_cape_deliveries(ds.cape_deliveries_path(required=True))
+
+    combined = pd.concat([train_df, val_df], ignore_index=True)
+    person_by_player = getattr(feature_context, "person_by_player", None) or {}
+    name_by_person = {}
+    if person_by_player and bbb_dir:
+        cols = ["match_date", "striker_id", "bowler_id", "runs_batter", "is_wide",
+                "is_wicket", "is_super_over"]
+        deliveries = pd.read_parquet(os.path.join(bbb_dir, "deliveries.parquet"), columns=cols)
+        persons = sorted({person_by_player[p] for p in combined["playerId"].unique()
+                          if p in person_by_player})
+        links = bridge(cape_df, deliveries, persons)
+        print("  CAPE bridge:", links["status"].value_counts().to_dict())
+        name_by_person = dict(links.dropna(subset=["cape_name"])[["person_id", "cape_name"]]
+                              .itertuples(index=False))
+        del deliveries
+
+    feats, blocks, report = build_cape_features(
+        combined, cape_df, cfg, person_by_player, name_by_person,
+    )
+    if report["unmatched"]:
+        print(f"  CAPE: {report['unmatched']} auction players without CAPE data "
+              f"(flagged cape_is_missing), e.g. {report['unmatched_names'][:8]}")
+
+    n = len(train_df)
+    out = []
+    for frame, part in ((train_df, feats.iloc[:n]), (val_df, feats.iloc[n:])):
+        attrs = dict(frame.attrs)
+        joined = pd.concat([frame.reset_index(drop=True), part.reset_index(drop=True)], axis=1)
+        # Metadata, not a feature (not in any attrs block): which CAPE player
+        # each row was matched to, for substitute lists and audits.
+        joined["cape_name"] = report["names"].iloc[:n].to_numpy() if frame is train_df \
+            else report["names"].iloc[n:].to_numpy()
+        joined.attrs = attrs
+        joined.attrs["player_feature_columns"] = list(attrs["player_feature_columns"]) + blocks["player"]
+        joined.attrs["auction_state_columns"] = list(attrs["auction_state_columns"]) + blocks["auction_state"]
+        joined.attrs["team_state_columns"] = list(attrs["team_state_columns"]) + blocks["team_state"]
+        joined.attrs["cape_report"] = report
+        out.append(joined)
+    return out[0], out[1]
 
 
 def train_from_prepared(prepared, seed=None, scale_features=None):

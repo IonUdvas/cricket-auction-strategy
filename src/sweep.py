@@ -82,6 +82,7 @@ DATA_KEYS_AFFECTING_BUILD = (
     "max_role_cardinality",
     "drop_role_identity_columns",
     "drop_role_leaky_columns",
+    "cape",
 )
 
 
