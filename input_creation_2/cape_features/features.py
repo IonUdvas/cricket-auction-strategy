@@ -70,6 +70,14 @@ DEFAULTS = {
     # 2022-01-01): with less shrinkage the similarity-pooled venue form
     # predicted later venue form WORSE than overall form.
     "venue_fit_kappa": 3000,
+    # How a player's Impact is pooled across venues for a venue score:
+    # "kernel" = similarity-weighted over every venue, "cluster" = over the
+    # venues in the same hierarchical (Ward) venue cluster.
+    "venue_pooling": "kernel",
+    "venue_n_clusters": 8,
+    # Describe venues by how they treat each batter / bowler archetype (the
+    # style clusters), on top of bowler type x phase and batter hand x phase.
+    "venue_player_groups": True,
     "profile_min_balls": 120,
     "n_clusters": 8,
     "substitute_quantile": 0.10,
@@ -142,15 +150,17 @@ class AuctionContext:
     """Everything the features need for one auction date, from one fit."""
 
     def __init__(self, snapshot, cfg):
+        self.cfg = dict(cfg)
         self.cutoff = snapshot.cutoff
         self.ratings = P.rating_table(snapshot, cfg["shrink_balls"])
         balls = snapshot.balls
         self.venue_balls = balls[balls["legal"]].groupby("venue").size()
-        self.venue_profile = V.venue_profiles(balls, snapshot.cutoff, snapshot.venue_level,
-                                              cfg["half_life_years"], cfg["venue_min_balls"])
-        self.venue_sim = V.venue_similarity(self.venue_profile)
         self.player_venue = {"bat": snapshot.bat_ground, "bowl": snapshot.bowl_ground}
         self.player_overall = {"bat": snapshot.bat, "bowl": snapshot.bowl}
+
+        # Player archetypes first: the venue profile describes how a venue
+        # treats each archetype (e.g. left-handed openers, pinch hitters,
+        # death-overs left-arm pace), so the groups have to exist before it.
         self.profiles, self.z, self.threshold = {}, {}, {}
         rng = np.random.default_rng(0)
         for role in ROLES:
@@ -163,12 +173,35 @@ class AuctionContext:
                 rng.choice(prof.index.to_numpy(), 1500, replace=False))
             self.threshold[role] = P.close_substitute_threshold(
                 P.style_distance(prof, sample, self.z[role]), cfg["substitute_quantile"])
+
+        groups = cfg["venue_player_groups"]
+        self.venue_profile = V.venue_profiles(
+            balls, snapshot.cutoff, snapshot.venue_level, cfg["half_life_years"],
+            cfg["venue_min_balls"],
+            batter_groups=self.profiles["bat"]["cluster"] if groups else None,
+            bowler_groups=self.profiles["bowl"]["cluster"] if groups else None)
+        self.venue_sim = V.pooling_similarity(self.venue_profile, cfg["venue_pooling"],
+                                              cfg["venue_n_clusters"])
+        self.venue_cluster = V.venue_clusters(self.venue_profile, cfg["venue_n_clusters"])[0]
         self.info = dict(snapshot.info)
+
+    def venue_scores(self, role: str, venues=None, players=None, kappa=None, prior_balls=None):
+        """The player x venue Impact score table for one role (see
+        venues.player_venue_scores), optionally restricted to `players`."""
+        pv, ov = self.player_venue[role], self.player_overall[role]
+        if players is not None:
+            keep = set(players)
+            pv = pv[pv.index.get_level_values("player").isin(keep)]
+            ov = ov[ov.index.isin(keep)]
+        return V.player_venue_scores(pv, ov, self.venue_sim, venues,
+                                     kappa if kappa is not None else self.cfg["venue_fit_kappa"],
+                                     prior_balls if prior_balls is not None else self.cfg["shrink_balls"])
 
 
 def _cache_key(cape_df, cutoff, cfg) -> str:
     keys = ("recent_years", "shrink_balls", "half_life_years", "venue_min_balls",
-            "profile_min_balls", "n_clusters", "substitute_quantile", "competitions")
+            "profile_min_balls", "n_clusters", "substitute_quantile", "competitions",
+            "venue_pooling", "venue_n_clusters", "venue_player_groups")
     h = hashlib.sha1(repr((len(cape_df), str(cape_df["match_date"].max()), cutoff,
                            {k: cfg.get(k) for k in keys})).encode()).hexdigest()[:12]
     return f"cape_{cutoff}_{h}.pkl"

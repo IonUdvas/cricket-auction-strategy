@@ -214,3 +214,39 @@ def test_attach_extends_attrs_on_both_splits(deliveries, tmp_path):
     assert len(tr2) == len(tr) and len(va2) == len(va)
     # the per-auction cache was written and is reused
     assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_player_venue_scores_and_leaderboard():
+    pv = pd.DataFrame({"player": ["x", "x", "y", "y"], "venue": ["A", "B", "A", "C"],
+                       "Balls": [400.0, 400.0, 400.0, 400.0], "Impact": [80.0, 0.0, -40.0, 40.0]}
+                      ).set_index(["player", "venue"])
+    ov = pv.groupby(level="player")[["Balls", "Impact"]].sum()
+    labels = pd.Series([1, 1, 2], index=["A", "B", "C"])
+    sim = V.cluster_similarity(labels)
+    assert sim.loc["A", "B"] == 1.0 and sim.loc["A", "C"] == 0.0
+    sc = V.player_venue_scores(pv, ov, sim, kappa=100.0)
+    assert set(sc["venue"]) == {"A", "B", "C"}
+    # at A (pooled with B): x has 80 over 800 balls, y has -40 over 400 balls
+    a = sc[sc["venue"] == "A"].set_index("player")
+    assert a.loc["x", "eff_balls"] == 800.0 and a.loc["y", "eff_balls"] == 400.0
+    top = V.venue_leaderboard(sc, "A", top=1, min_eff_balls=0)
+    assert top.loc[0, "player"] == "x"
+
+
+def test_venue_profile_has_hand_and_archetype_blocks(deliveries):
+    s = build_snapshot(deliveries, "2019-01-01")
+    groups = pd.Series({p: ("pinch" if p.endswith(("1", "2")) else "anchor")
+                        for p in set(s.balls["batsman"])})
+    prof = V.venue_profiles(s.balls, s.cutoff, s.venue_level, min_balls=200, batter_groups=groups)
+    assert {"bat_RHB_pp", "batgrp_pinch", "batgrp_anchor", "imp_pace_death"} <= set(prof.columns)
+    assert np.isfinite(prof.to_numpy()).all()
+
+
+def test_cluster_pooling_runs_end_to_end(deliveries):
+    players = sorted(set(deliveries["batsman"]))[:8]
+    fr = auction_frame(2019, "2018-12-18", players)
+    cfg = dict(SMALL, venue_pooling="cluster", venue_n_clusters=2)
+    F, cols, _ = build_cape_features(fr, deliveries, cfg, verbose=False)
+    assert np.isfinite(F.to_numpy()).all()
+    known = F[fr["playerId"] != 999]
+    assert (known["cape_venue_is_missing"] == 0).all()

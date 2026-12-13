@@ -75,44 +75,85 @@ def eb_shrink(mean: pd.DataFrame, n_eff: pd.DataFrame, within_var: pd.Series) ->
     return out
 
 
+def _group_cells(b: pd.DataFrame, keep, group: pd.Series, value: str, prefix: str,
+                 labels=None) -> tuple[dict, dict, dict]:
+    """Recency-weighted mean of `value` per (venue, group) and its effective
+    n, plus the ball-level within-cell variance, one column per group."""
+    x = b.assign(g=group.reindex(b.index)).dropna(subset=["g"])
+    x = x.assign(wx=x["w"] * x[value], wx2=x["w"] * x[value] ** 2, w2=x["w"] ** 2)
+    agg = x.groupby(["venue", "g"])[["w", "wx", "wx2", "w2"]].sum()
+    labels = sorted(x["g"].unique()) if labels is None else labels
+    means, neffs, within = {}, {}, {}
+    for lab in labels:
+        cell = f"{prefix}_{lab}"
+        try:
+            sub = agg.xs(lab, level="g")
+        except KeyError:
+            sub = pd.DataFrame(columns=["w", "wx", "wx2", "w2"], dtype=float)
+        sub = sub.reindex(keep).fillna(0.0)
+        means[cell] = sub["wx"] / sub["w"].replace(0, np.nan)
+        neffs[cell] = (sub["w"] ** 2 / sub["w2"].replace(0, np.nan)).fillna(0.0)
+        tot = sub.sum()
+        mu = tot["wx"] / tot["w"] if tot["w"] > 0 else 0.0
+        within[cell] = (tot["wx2"] / tot["w"] - mu ** 2) if tot["w"] > 0 else np.nan
+    return means, neffs, within
+
+
 def venue_profiles(balls: pd.DataFrame, cutoff, venue_level: pd.Series | None = None,
-                   half_life_years: float | None = 3.0, min_balls: int = 2000) -> pd.DataFrame:
+                   half_life_years: float | None = 3.0, min_balls: int = 2000,
+                   batter_groups: pd.Series | None = None,
+                   bowler_groups: pd.Series | None = None,
+                   blocks=("bowl_type", "bat_hand", "bat_group", "bowl_group")) -> pd.DataFrame:
     """One row per venue with at least `min_balls` legal balls before `cutoff`.
 
-    Columns: level, then <metric>_<group>_<phase> for metric in (rae, imp).
-    `rae` is the bowler-view RAE/ball (positive = bowlers of that group concede
-    more than expected there); `imp` is bowling Impact/ball (positive = good
-    for that group).  Attrs: n_balls (per venue), kappa (per cell)."""
+    How a venue treats each KIND of player, in CAPE units:
+
+      level                    fitted RAE venue multiplier (log), recency-weighted
+      rae_/imp_<grp>_<phase>   bowler-view RAE/ball and bowling Impact/ball for
+                               pace / finger spin / wrist spin, per phase
+                               (block "bowl_type")
+      bat_<LHB|RHB>_<phase>    batting Impact/ball of left- and right-handers,
+                               per phase (block "bat_hand")
+      batgrp_<label>           batting Impact/ball of each batter archetype
+                               (block "bat_group"; `batter_groups` maps CAPE
+                               batter name -> label, e.g. the data-driven style
+                               clusters, or curated tags such as pinch hitter)
+      bowlgrp_<label>          the same for bowler archetypes (`bowler_groups`)
+
+    Every cell is an empirical-Bayes shrunk mean, so a thin cell reads as
+    "average venue" instead of noise.  Attrs: n_balls, kappa."""
     b = balls[balls["legal"]].copy()
-    b["group"] = b["bowler_type"].map(BOWLER_GROUPS)
     b["w"] = recency_weights(b["match_date"], cutoff, half_life_years)
 
     n_balls = b.groupby("venue").size()
     keep = n_balls.index[n_balls >= min_balls]
     b = b[b["venue"].isin(keep)]
-    typed = b.dropna(subset=["group"])
+    tag = b["phase"].map(PHASE_TAG)
 
     means, neffs, within = {}, {}, {}
-    for metric, col in (("rae", "rae_bowl"), ("imp", "bowl_imp")):
-        x = typed.assign(wx=typed["w"] * typed[col], wx2=typed["w"] * typed[col] ** 2,
-                         w2=typed["w"] ** 2)
-        g = x.groupby(["venue", "group", "phase"])[["w", "wx", "wx2", "w2"]].sum()
-        for grp in GROUP_ORDER:
-            for ph in PHASES:
-                cell = f"{metric}_{grp}_{PHASE_TAG[ph]}"
-                try:
-                    sub = g.xs((grp, ph), level=("group", "phase"))
-                except KeyError:
-                    sub = pd.DataFrame(columns=["w", "wx", "wx2", "w2"], dtype=float)
-                sub = sub.reindex(keep).fillna(0.0)
-                m = sub["wx"] / sub["w"].replace(0, np.nan)
-                means[cell] = m
-                neffs[cell] = (sub["w"] ** 2 / sub["w2"].replace(0, np.nan)).fillna(0.0)
-                tot = sub.sum()
-                mu = tot["wx"] / tot["w"] if tot["w"] > 0 else 0.0
-                within[cell] = (tot["wx2"] / tot["w"] - mu ** 2) if tot["w"] > 0 else np.nan
 
-    shrunk = eb_shrink(pd.DataFrame(means), pd.DataFrame(neffs), pd.Series(within))
+    def add(parts):
+        for d, part in zip((means, neffs, within), parts):
+            d.update(part)
+
+    if "bowl_type" in blocks:
+        grp = b["bowler_type"].map(BOWLER_GROUPS)
+        cell = (grp + "_" + tag).where(grp.notna())
+        labels = [f"{g}_{PHASE_TAG[p]}" for g in GROUP_ORDER for p in PHASES]
+        add(_group_cells(b, keep, cell, "rae_bowl", "rae", labels))
+        add(_group_cells(b, keep, cell, "bowl_imp", "imp", labels))
+    if "bat_hand" in blocks and "batsman_hand" in b.columns:
+        h = b["batsman_hand"].astype(str).str.lower().str[:1].map({"l": "LHB", "r": "RHB"})
+        cell = (h + "_" + tag).where(h.notna())
+        labels = [f"{x}_{PHASE_TAG[p]}" for x in ("LHB", "RHB") for p in PHASES]
+        add(_group_cells(b, keep, cell, "bat_imp", "bat", labels))
+    if "bat_group" in blocks and batter_groups is not None:
+        add(_group_cells(b, keep, b["batsman"].map(batter_groups), "bat_imp", "batgrp"))
+    if "bowl_group" in blocks and bowler_groups is not None:
+        add(_group_cells(b, keep, b["bowler"].map(bowler_groups), "bowl_imp", "bowlgrp"))
+
+    shrunk = eb_shrink(pd.DataFrame(means, index=keep), pd.DataFrame(neffs, index=keep),
+                       pd.Series(within))
     prof = pd.DataFrame(index=pd.Index(keep, name="venue"))
     lvl = venue_level.reindex(keep) if venue_level is not None else pd.Series(0.0, index=keep)
     prof["level"] = lvl.fillna(0.0).to_numpy()
@@ -162,6 +203,26 @@ def venue_clusters(profile: pd.DataFrame, n_clusters: int = 6):
 def most_similar(sim: pd.DataFrame, venue: str, top: int = 10) -> pd.Series:
     """The `top` venues most similar to `venue` (itself excluded)."""
     return sim[venue].drop(venue).sort_values(ascending=False).head(top)
+
+
+def cluster_similarity(labels: pd.Series) -> pd.DataFrame:
+    """Hard pooling: similarity 1 within a venue cluster, 0 across."""
+    v = labels.to_numpy()
+    return pd.DataFrame((v[:, None] == v[None, :]).astype(float),
+                        index=labels.index, columns=labels.index)
+
+
+def pooling_similarity(profile: pd.DataFrame, pooling: str = "kernel",
+                       n_clusters: int = 8) -> pd.DataFrame:
+    """The venue x venue weights used to pool a player's Impact:
+    "kernel" = Gaussian-kernel similarity (soft), "cluster" = same Ward
+    cluster (hard, the hierarchical-clustering reading)."""
+    if pooling == "cluster":
+        labels, _ = venue_clusters(profile, n_clusters)
+        return cluster_similarity(labels)
+    if pooling == "kernel":
+        return venue_similarity(profile)
+    raise ValueError(f"pooling must be 'kernel' or 'cluster', not {pooling!r}")
 
 
 def resolve_venue(patterns, venues, n_balls: pd.Series | None = None):
@@ -248,7 +309,8 @@ def _player_venue_impact(balls: pd.DataFrame, role: str) -> pd.DataFrame:
 def venue_transfer_check(balls: pd.DataFrame, split_date, role: str = "bowl",
                          min_later_balls: int = 60, min_venue_balls: int = 2000,
                          half_life_years: float | None = 3.0, kappa: float = 3000.0,
-                         venue_level: pd.Series | None = None) -> dict:
+                         venue_level: pd.Series | None = None, pooling: str = "kernel",
+                         n_clusters: int = 8, player_groups: bool = True) -> dict:
     """Split-half test of venue similarity, using only `balls` (one snapshot).
 
     Profiles, similarity and each player's earlier form come from balls
@@ -269,8 +331,14 @@ def venue_transfer_check(balls: pd.DataFrame, split_date, role: str = "bowl",
     split = pd.Timestamp(split_date)
     early = balls[balls["match_date"] < split]
     late = balls[balls["match_date"] >= split]
-    prof = venue_profiles(early, split, venue_level, half_life_years, min_venue_balls)
-    sim = venue_similarity(prof)
+    bat_g = bowl_g = None
+    if player_groups:                      # archetypes from the EARLY data only
+        from input_creation_2.cape_features import players as P
+        bat_g = P.cluster_players(P.style_profiles(early, split, "bat"), n_clusters)["cluster"]
+        bowl_g = P.cluster_players(P.style_profiles(early, split, "bowl"), n_clusters)["cluster"]
+    prof = venue_profiles(early, split, venue_level, half_life_years, min_venue_balls,
+                          batter_groups=bat_g, bowler_groups=bowl_g)
+    sim = pooling_similarity(prof, pooling, n_clusters)
 
     pv_e = _player_venue_impact(early, role)
     ov_e = pv_e.groupby(level="player")[["Balls", "Impact"]].sum()
@@ -316,3 +384,36 @@ def venue_transfer_check(balls: pd.DataFrame, split_date, role: str = "bowl",
         summary[k]["wmse_vs_overall_pct"] = 100.0 * (summary[k]["wmse"] / base - 1.0)
     return {"pairs": len(R), "players": R["player"].nunique(), "venues": R["venue"].nunique(),
             "summary": pd.DataFrame(summary).T, "table": R}
+
+
+# ---------------------------------------------------------------------------
+# The player x venue score table
+# ---------------------------------------------------------------------------
+
+def player_venue_scores(player_venue: pd.DataFrame, player_overall: pd.DataFrame,
+                        sim: pd.DataFrame, venues=None, kappa: float = 3000.0,
+                        prior_balls: float = 0.0) -> pd.DataFrame:
+    """Impact score for every player at every venue in `venues` (all profiled
+    venues by default): the player's Impact/ball pooled over venues like it
+    (venue_fit with that venue as the only home).  Long format: player,
+    venue, score, score_vs_overall, eff_balls."""
+    venues = list(sim.index) if venues is None else list(venues)
+    out = []
+    for v in venues:
+        f = venue_fit(player_venue, player_overall, sim, {v: 1.0}, kappa, prior_balls=prior_balls)
+        f = f.dropna(subset=["fit"]).rename(columns={"fit": "score",
+                                                    "fit_minus_overall": "score_vs_overall"})
+        f.index.name = "player"
+        out.append(f.reset_index().assign(venue=v))
+    cols = ["player", "venue", "score", "score_vs_overall", "eff_balls"]
+    return pd.concat(out, ignore_index=True)[cols] if out else pd.DataFrame(columns=cols)
+
+
+def venue_leaderboard(scores: pd.DataFrame, venue: str, top: int = 20,
+                      min_eff_balls: float = 300.0, players=None) -> pd.DataFrame:
+    """Players with the highest Impact score at `venue` (optionally among
+    `players`, e.g. this auction's pool), with enough pooled evidence."""
+    s = scores[(scores["venue"] == venue) & (scores["eff_balls"] >= min_eff_balls)]
+    if players is not None:
+        s = s[s["player"].isin(set(players))]
+    return s.sort_values("score", ascending=False).head(top).reset_index(drop=True)
