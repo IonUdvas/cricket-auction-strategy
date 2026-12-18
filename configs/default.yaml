@@ -135,6 +135,13 @@ data:
   # (0.01, basePrice) either way (review finding H1).
   ineligible_never_bidders: raise_bound
 
+  # Minimum squad a team must finish with (review finding L5). A team
+  # keeps money for its unfilled minimum slots at the edition's lowest
+  # base price, so its maximum bid is below its purse. That maximum
+  # decides who could bid (above) and right-censors an outbid team that
+  # could not afford the next bid. null turns it off (ablation).
+  min_squad_size: 18
+
   # Price level across editions (review finding M8). Two options, meant
   # to be ablated against each other:
   #   edition_context: true  adds edition_purse_lakh and edition_is_mega

@@ -560,3 +560,82 @@ def test_M6_cache_key_tracks_table_contents_and_new_data_keys():
 if __name__ == "__main__":
     import sys
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# ---------------------------------------------------------------------------
+# L5: money kept back for the minimum squad
+# ---------------------------------------------------------------------------
+
+def _reserve_auction():
+    """
+    One lot, base 20 L. CSK bids 20, MI bids 80, CSK passes, MI buys
+    at 80. Purse 100, so CSK's 100 L purse looks like room for 100,
+    but with min squad 3 it must keep 2 x 20 L: its max bid is 60.
+    """
+    players = _players([
+        {"playerId": 1, "playerName": "a", "basePrice": "20 Lakh",
+         "auctionPrice": "80 Lakh", "auctionStatus": "SOLD",
+         "playsForTeam": "MI"},
+        {"playerId": 2, "playerName": "b", "basePrice": "70 Lakh",
+         "auctionPrice": None, "auctionStatus": "UNSOLD",
+         "playsForTeam": None},
+    ])
+    bids = _bids([(1, "CSK", "20 Lakh", 1), (1, "MI", "80 Lakh", 2)],
+                 players)
+    return players, bids
+
+
+def test_L5_max_bid_keeps_money_for_minimum_squad():
+    players, bids = _reserve_auction()
+    engine = eng.AuctionReplayEngine(bids, players, auction_max_purse=100,
+                                     min_squad_size=3)
+    engine.replay()
+    # MI bought one at 80: 20 left, 3 - 1 - 1 = 1 slot reserved at the
+    # roster's lowest base (20) -> it can bid nothing more.
+    assert engine._reserve_price() == 20.0
+    assert engine.max_bid("MI") == 0.0
+    # CSK bought nothing: 100 - (3 - 0 - 1) * 20.
+    assert engine.max_bid("CSK") == 60.0
+
+
+def test_L5_off_by_default_is_the_purse():
+    players, bids = _reserve_auction()
+    engine = eng.AuctionReplayEngine(bids, players, auction_max_purse=100)
+    engine.replay()
+    assert engine.max_bid("CSK") == 100.0
+
+
+def test_L5_outbid_beyond_max_bid_is_right_censored():
+    players, bids = _reserve_auction()
+    _, off = _replay(players, bids, purse=100)
+    row = _row(off, 1, "CSK")
+    assert (row["observation_type"], row["lower"], row["upper"]) == (
+        "interval", 20.0, 80.0)
+
+    engine, on = _replay(players, bids, purse=100, min_squad_size=3)
+    row = _row(on, 1, "CSK")
+    # CSK could not bid 80 (max 60), so passing tells only "worth >= 20".
+    assert row["observation_type"] == "right"
+    assert row["lower"] == 20.0
+    assert len(engine.diagnostics["outbid_at_purse_limit"]) == 1
+
+
+def test_L5_reserve_makes_a_team_ineligible_for_never_bidder_rows():
+    players, bids = _reserve_auction()
+    engine, t = _replay(players, bids, purse=100, min_squad_size=3)
+    # Lot 2 (base 70, unsold): CSK's max bid is 60 < 70, so its silence
+    # is not "valued below base" -> unknown, dropped from training.
+    csk = t[(t["playerId"] == 2) & (t["team"] == "CSK")]
+    assert csk.empty or csk.iloc[0]["observation_type"] == "unknown"
+    reasons = {r[3] for r in engine.diagnostics["ineligible_never_bidder"]
+               if r[0] == 2 and r[2] == "CSK"}
+    assert reasons == {"purse_reserve"}
+
+
+def test_L5_explicit_reserve_price_and_sale_check():
+    players, bids = _reserve_auction()
+    engine, _ = _replay(players, bids, purse=100, min_squad_size=3,
+                        slot_reserve_price=50)
+    # MI paid 80 with a max bid of 100 - 2 * 50 = 0: counted, not fixed.
+    assert engine._reserve_price() == 50.0
+    assert len(engine.diagnostics["winner_over_max_bid"]) == 1

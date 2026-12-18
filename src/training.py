@@ -518,6 +518,7 @@ def build_training_df(
     bid_increments = (default_bid_increments()
                       if data_cfg.get("bid_increments", True) else None)
     ineligible_rule = data_cfg.get("ineligible_never_bidders", "raise_bound")
+    min_squad_size = data_cfg.get("min_squad_size", None)
     if verify_strict is None:
         verify_strict = data_cfg.get("verify_strict", False)
 
@@ -539,6 +540,7 @@ def build_training_df(
             auction_season=year,
             bid_increments=bid_increments,
             ineligible_never_bidders=ineligible_rule,
+            min_squad_size=min_squad_size,
         )
         if data_cfg.get("edition_context", False):
             training_df = add_edition_context(training_df, year)

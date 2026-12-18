@@ -124,6 +124,8 @@ class AuctionReplayEngine:
         archetype_df=None,
         bid_increment=None,
         ineligible_never_bidders="raise_bound",
+        min_squad_size=None,
+        slot_reserve_price=None,
     ):
         """
         bid_increment : callable(amount_lakh) -> increment_lakh, or None.
@@ -142,6 +144,24 @@ class AuctionReplayEngine:
             (all its silence shows is that it did not pay more) and the
             row is dropped on an unsold lot, where no higher bound exists
             (review finding H1). "base_price" is the old behaviour.
+        min_squad_size : int or None.
+            The minimum squad a team must finish with (18 in the IPL).
+            A team must keep enough money to fill its remaining minimum
+            slots at the cheapest base price, so the most it can bid is
+
+                remaining_purse - max(0, min_squad_size - bought - 1)
+                                  * slot_reserve_price
+
+            (review finding L5). With it, a team whose maximum bid is
+            below the base price counts as unable to bid (H1), and an
+            outbid team that could not afford the bid it declined is
+            right-censored at its last bid instead of being given an
+            upper bound it never chose. None turns the rule off.
+        slot_reserve_price : float (lakh) or None.
+            The price reserved per unfilled minimum slot. None takes the
+            lowest base price in this edition's roster, which is the
+            cheapest a slot can be filled for (20 L up to 2024, 30 L
+            from 2025).
         """
         if ineligible_never_bidders not in ("raise_bound", "base_price"):
             raise ValueError(
@@ -166,6 +186,8 @@ class AuctionReplayEngine:
         self.overseas_limit = overseas_limit
         self.bid_increment = bid_increment
         self.ineligible_never_bidders = ineligible_never_bidders
+        self.min_squad_size = min_squad_size
+        self.slot_reserve_price = slot_reserve_price
 
         ############################################################
         # Internal state
@@ -205,6 +227,8 @@ class AuctionReplayEngine:
             "sale_price_missing": [],
             "ineligible_never_bidder": [],
             "overseas_flag_blank": [],
+            "outbid_at_purse_limit": [],
+            "winner_over_max_bid": [],
         }
 
         ############################################################
@@ -873,6 +897,36 @@ class AuctionReplayEngine:
         )
         return None, winning_bid, None
 
+    def _reserve_price(self):
+        """Lakh reserved per unfilled minimum slot (L5)."""
+        if self.slot_reserve_price is not None:
+            return float(self.slot_reserve_price)
+        cached = getattr(self, "_slot_reserve_cache", None)
+        if cached is None:
+            base = pd.to_numeric(self.player_df.get("basePrice"),
+                                 errors="coerce")
+            base = base[base > 0] if base is not None else base
+            cached = float(base.min()) if base is not None and len(base) else 0.0
+            self._slot_reserve_cache = cached
+        return cached
+
+    def max_bid(self, team):
+        """
+        The most `team` can bid right now: its purse less the money it
+        must keep for the minimum squad (review finding L5). The purse
+        itself when the rule is off.
+        """
+        state = (self.team_state or {}).get(team)
+        if state is None:
+            return np.nan
+        purse = float(state["remaining_purse"])
+        if getattr(self, "min_squad_size", None) is None:
+            return purse
+        # This lot fills one of the slots, so it is not reserved for.
+        unfilled = max(0, int(self.min_squad_size)
+                       - int(state["players_bought"]) - 1)
+        return purse - unfilled * self._reserve_price()
+
     def _ineligibility(self, team, player):
         """
         Why `team` could not have bid on `player` at the opening price,
@@ -889,6 +943,8 @@ class AuctionReplayEngine:
         base = player.get("basePrice")
         if pd.notna(base) and state["remaining_purse"] < float(base):
             return "purse_below_base"
+        if pd.notna(base) and self.max_bid(team) < float(base):
+            return "purse_reserve"
         return None
 
     def _never_bidder(self, player, team, upper_if_ineligible):
@@ -1080,6 +1136,29 @@ class AuctionReplayEngine:
                 step = self.bid_increment(upper)
                 if pd.notna(step) and step > 0:
                     upper = upper + float(step)
+
+            ################################################
+            # Outbid beyond what the team could pay (review
+            # finding L5). Declining a bid it could not afford says
+            # nothing about its value, only that it was worth at
+            # least its own last bid: right-censored, like a winner.
+            ################################################
+            if getattr(self, "min_squad_size", None) is not None:
+                limit = self.max_bid(team)
+                if pd.notna(limit) and limit < upper:
+                    summary[team].update({
+                        "previous_bid": info["previous_bid"],
+                        "last_bid": lower,
+                        "lower": lower,
+                        "upper": self._winner_upper_bound(lower),
+                        "winner": False,
+                        "observation_type": "right",
+                    })
+                    self.diagnostics["outbid_at_purse_limit"].append(
+                        (player["playerId"], player["playerName"], team,
+                         lower, upper, limit)
+                    )
+                    continue
 
             summary[team].update({
                 "previous_bid": info["previous_bid"],
@@ -1368,6 +1447,17 @@ class AuctionReplayEngine:
             self.diagnostics["sale_price_below_base"].append(
                 (player["playerId"], player["playerName"],
                  price, player["basePrice"])
+            )
+
+        # A sale above the L5 maximum bid means the rule (or the data)
+        # is off for this team: counted, not corrected.
+        if (getattr(self, "min_squad_size", None) is not None
+                and str(player.get("auctionStatus", "")).upper()
+                not in self.PREAUCTION_STATUSES
+                and price > self.max_bid(team) + 1e-6):
+            self.diagnostics["winner_over_max_bid"].append(
+                (player["playerId"], player["playerName"], team,
+                 price, self.max_bid(team))
             )
 
         state["remaining_purse"] -= price

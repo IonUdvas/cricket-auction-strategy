@@ -36,13 +36,6 @@ way `PlayerFeatureContext` builds career features. Until then the experiment
 notebook measures the effect with two ablations: tags removed from the role
 block only, and tags removed from the role block and zeroed in the engine.
 
-### L5: minimum-purse rule
-
-A team must keep enough money to fill its remaining slots at the minimum base
-price, so its real maximum bid is below its purse. The engine does not model
-this, nor a list of interested teams. Eligibility for H1 uses only "purse below
-the base price".
-
 ### M9: identity resolution uses post-auction squads (not a leak)
 
 `input_creation_2/player_features/squad_index.py` narrows name-matched
@@ -73,6 +66,7 @@ No change needed.
 | L1 | Retained players produce no rows | Correct as is (retention prices are not bids); documented, and covered by a test | `auction_replay_engine.py` |
 | L2 | Money float noise | Rounded to 2 decimals of a lakh | `money.py` |
 | L3 | Blank overseas flag counted as overseas | Blank is not overseas, and is counted in the diagnostics | `auction_replay_engine.py::_apply_sale` |
+| L5 | Teams treated as able to spend their whole purse | Maximum bid = purse less the minimum-squad reserve (`data.min_squad_size: 18`, lowest base price per slot). It decides who could bid (H1) and right-censors an outbid team that could not afford the next bid. Real data: 16 outbid rows changed over 2018-2026, no sale above a maximum bid | `auction_replay_engine.py::max_bid` |
 | L4 | Scalers fit on dropped rows; partial last batch | Scalers fit on kept rows; `training.drop_last` | `src/training.py` |
 | L6 | Evaluation errors silent | In the experiment notebook's evaluation suite | notebook |
 | L7 | Permutation importance shuffled within a player | Player-level shuffling, in the experiment notebook | notebook |

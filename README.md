@@ -28,7 +28,12 @@ shotquality/    t20_bbb.parquet
                 t20_combined.parquet
 identity/       cricinfo_resolution.csv  hand-verified identity decisions
 auction/        player_archetypes.csv    24 curated tags per player
+                bid_increments.csv       bid step per season and price band
 ```
+
+`bid_increments.csv` is derived from the auction trail by the Kaggle notebook
+`derive_bid_increments.ipynb` (kept outside this repo). Without it the replay
+engine keeps the old outbid bound and says so.
 
 The directory names are load-bearing: `data_sources` recognises the mount by
 looking for `shotquality/`, and `cricsheet_sources()` globs `cricsheet/*.zip`.

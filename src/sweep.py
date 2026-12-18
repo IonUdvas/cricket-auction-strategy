@@ -87,6 +87,7 @@ DATA_KEYS_AFFECTING_BUILD = (
     "drop_role_leaky_columns",
     "bid_increments",
     "ineligible_never_bidders",
+    "min_squad_size",
     "edition_context",
 )
 

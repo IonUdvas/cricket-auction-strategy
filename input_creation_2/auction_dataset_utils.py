@@ -592,6 +592,7 @@ def build_training_samples(
     auction_season=None,
     bid_increments=None,
     ineligible_never_bidders="raise_bound",
+    min_squad_size=None,
 ):
     """
     Build the complete training dataframe.
@@ -666,6 +667,7 @@ def build_training_samples(
         archetype_df=archetype_df,
         bid_increment=step_fn,
         ineligible_never_bidders=ineligible_never_bidders,
+        min_squad_size=min_squad_size,
     )
 
     outputs = engine.replay()
