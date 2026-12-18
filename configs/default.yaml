@@ -161,6 +161,20 @@ data:
   edition_context: false
   price_normalisation: none
 
+  # Home-venue Impact: how good a player is at the BIDDING team's home
+  # grounds (configs/home_grounds.yaml), from the venue-impact feed
+  # notebook. Adds six player-block columns per row:
+  #   venue_{bat,bowl}_impact_home   venue-specific Impact/ball there
+  #   venue_{bat,bowl}_fit_home      the venue part alone (vs his overall)
+  #   venue_{bat,bowl}_is_missing    player not in the feed for that role
+  # Needs the feed notebook's output attached (Add Input -> Notebooks);
+  # it is found by its folder name, venue_impact/. feed_dir overrides
+  # the search. Turning this on changes the stage-1 cache key.
+  venue_impact:
+    enabled: false
+    feed_dir: null
+    home_grounds: configs/home_grounds.yaml
+
 training:
 
   # The ceiling, not the plan: early stopping is what ends the run.

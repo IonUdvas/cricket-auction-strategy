@@ -17,6 +17,7 @@ file dropped into the working tree is never read even if it is never committed.
 | `udvasbasak2/ipl-auction-model-inputs` | yes | Cricsheet zips, shot-quality feeds, curated CSVs |
 | `udvasbasak2/ipl-auction-trail-data` | yes | Auction trail, completed players, earnings |
 | `rhitankar21/t20-data-for-auction-project` | no | IPL 2026 Hawkeye ball tracking |
+| venue-impact feed notebook (output) | no | Player × venue Impact per auction, for `data.venue_impact` |
 
 ### `ipl-auction-model-inputs` layout
 
@@ -37,6 +38,22 @@ engine keeps the old outbid bound and says so.
 
 The directory names are load-bearing: `data_sources` recognises the mount by
 looking for `shotquality/`, and `cricsheet_sources()` globs `cricsheet/*.zip`.
+
+### Venue-impact feed (optional)
+
+`data.venue_impact.enabled: true` adds six player-block columns: how good a
+player is, by CAPE Impact per ball, at the bidding team's home grounds
+(`configs/home_grounds.yaml`), plus missing flags. The numbers come from the
+Kaggle notebook `venue-impact-feed.ipynb` (kept outside this repo), which writes
+`/kaggle/working/venue_impact/`. Attach that notebook to the training notebook
+with **Add Input → Notebooks**; `data_sources.venue_impact_dir()` finds it by
+the folder name `venue_impact/`. Its cutoffs must equal `AUCTION_DATES` in
+`src/training.py`: a later cutoff raises, an earlier one warns.
+
+CAPE names are mapped to Cricsheet `person_id`s by matching per-match lines
+(runs, balls faced, balls bowled, runs conceded, wickets) between the feed's
+`cape_match_lines.parquet` and `deliveries.parquet`, with an exact-name
+fallback. The build prints how many players each route resolved.
 
 ### Built, not stored
 

@@ -773,6 +773,7 @@ def prepare_holdout_data(
         data.max_role_cardinality
         data.drop_role_identity_columns
         data.drop_role_leaky_columns
+        data.venue_impact            (only when enabled)
 
     Nothing under model.* or training.*, and not the seed. So a sweep of 36
     model/training configs x 5 seeds needs ONE call to this function, not 180.
@@ -1044,7 +1045,43 @@ def prepare_holdout_data(
             list(frame.attrs["player_feature_columns"]) + demo_columns
         )
 
+    ################################################################
+    # Home-venue Impact (data.venue_impact), from the venue-impact
+    # feed notebook's output. Off by default. Built on both splits
+    # at once, like roles and demographics, so a player resolves to
+    # one CAPE name everywhere and the two splits get the same six
+    # columns. See input_creation_2/venue_impact.py.
+    ################################################################
+
+    vi_cfg = data_cfg.get("venue_impact") or {}
+    if vi_cfg.get("enabled", False):
+        train_df, val_df = add_venue_impact(
+            train_df, val_df, bbb_dir, feature_context, vi_cfg)
+
     return train_df, val_df, encoder_manager, role_columns
+
+
+def add_venue_impact(train_df, val_df, bbb_dir, feature_context, vi_cfg):
+    """Attach the venue-impact block to both splits (see prepare_holdout_data)."""
+    from input_creation_2.venue_impact import attach_venue_impact
+
+    feed_dir = vi_cfg.get("feed_dir") or ds.venue_impact_dir(required=True)
+    import pyarrow.parquet as pq
+
+    path = os.path.join(bbb_dir, "deliveries.parquet")
+    have = set(pq.read_schema(path).names)
+    deliveries = pd.read_parquet(path, columns=[
+        c for c in ("match_date", "striker_id", "bowler_id", "runs_batter",
+                    "is_wide", "is_wicket", "is_super_over") if c in have])
+    home_grounds = vi_cfg.get("home_grounds")
+    if home_grounds and not os.path.isabs(home_grounds):
+        home_grounds = os.path.join(REPO_ROOT, home_grounds)
+    (train_df, val_df), _ = attach_venue_impact(
+        [train_df, val_df], feed_dir, deliveries,
+        feature_context.person_by_player, AUCTION_DATES,
+        home_grounds=home_grounds,
+    )
+    return train_df, val_df
 
 
 def train_from_prepared(prepared, seed=None, scale_features=None):
