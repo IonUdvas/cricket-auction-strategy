@@ -593,6 +593,8 @@ def build_training_samples(
     bid_increments=None,
     ineligible_never_bidders="raise_bound",
     min_squad_size=None,
+    winner_upper="max_bid",
+    winner_upper_cap=None,
 ):
     """
     Build the complete training dataframe.
@@ -668,6 +670,8 @@ def build_training_samples(
         bid_increment=step_fn,
         ineligible_never_bidders=ineligible_never_bidders,
         min_squad_size=min_squad_size,
+        winner_upper=winner_upper,
+        winner_upper_cap=winner_upper_cap,
     )
 
     outputs = engine.replay()

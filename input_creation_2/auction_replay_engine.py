@@ -126,6 +126,8 @@ class AuctionReplayEngine:
         ineligible_never_bidders="raise_bound",
         min_squad_size=None,
         slot_reserve_price=None,
+        winner_upper="max_bid",
+        winner_upper_cap=None,
     ):
         """
         bid_increment : callable(amount_lakh) -> increment_lakh, or None.
@@ -162,7 +164,32 @@ class AuctionReplayEngine:
             lowest base price in this edition's roster, which is the
             cheapest a slot can be filled for (20 L up to 2024, 30 L
             from 2025).
+        winner_upper : "max_bid" or "multiple".
+            The upper end of a right-censored row (winner, RTM-displaced,
+            matched at the top, outbid past its means). In an English
+            auction the runner-up sets the price, so the price says only
+            that the winner valued the player at least that much: a team
+            that would have gone to 8 Cr can buy at 2 Cr. "max_bid" caps
+            the row at the most the team could have bid on this lot
+            (its purse, less the L5 reserve when min_squad_size is set),
+            which is a real, team-specific limit and keeps the interval
+            finite. "multiple" is the old [P, WINNER_UPPER_MULTIPLE x P).
+            When the team's maximum is not above the price (bad data),
+            the multiple is used and the row is counted.
+        winner_upper_cap : float > 1 or None.
+            Under "max_bid", also cap the row at this multiple of the
+            price: upper = min(max bid, cap x price). None: no cap. For
+            the ablation of how loose the winner's bound may be.
         """
+        if winner_upper_cap is not None and not winner_upper_cap > 1:
+            raise ValueError(
+                f"winner_upper_cap must be > 1 or None, got "
+                f"{winner_upper_cap!r}")
+        if winner_upper not in ("max_bid", "multiple"):
+            raise ValueError(
+                f"winner_upper must be 'max_bid' or 'multiple', got "
+                f"{winner_upper!r}"
+            )
         if ineligible_never_bidders not in ("raise_bound", "base_price"):
             raise ValueError(
                 f"ineligible_never_bidders must be 'raise_bound' or "
@@ -188,6 +215,8 @@ class AuctionReplayEngine:
         self.ineligible_never_bidders = ineligible_never_bidders
         self.min_squad_size = min_squad_size
         self.slot_reserve_price = slot_reserve_price
+        self.winner_upper = winner_upper
+        self.winner_upper_cap = winner_upper_cap
 
         ############################################################
         # Internal state
@@ -229,6 +258,7 @@ class AuctionReplayEngine:
             "overseas_flag_blank": [],
             "outbid_at_purse_limit": [],
             "winner_over_max_bid": [],
+            "winner_upper_fallback": [],
         }
 
         ############################################################
@@ -753,10 +783,13 @@ class AuctionReplayEngine:
     def _winner_upper_bound(
         self,
         winning_bid,
+        team=None,
     ):
         """
-        Returns the artificial upper bound used for
-        right-censored winner observations.
+        The upper bound of a right-censored row. With `team` and
+        winner_upper="max_bid": the most that team could bid on this lot
+        (see __init__). Otherwise, or as the fallback, the old artificial
+        bound WINNER_UPPER_MULTIPLE x bid.
 
         The multiple is read from the module global on every call, so
         monkeypatching WINNER_UPPER_MULTIPLE takes effect on the next
@@ -774,6 +807,17 @@ class AuctionReplayEngine:
                 f"lower + 1e-3 and the row becomes a near-certain "
                 f"assertion carrying a huge NLL."
             )
+
+        if (team is not None
+                and getattr(self, "winner_upper", "multiple") == "max_bid"):
+            limit = self.max_bid(team)
+            if pd.notna(limit) and pd.notna(winning_bid) and limit > winning_bid:
+                cap = getattr(self, "winner_upper_cap", None)
+                if cap is not None:
+                    limit = min(limit, cap * winning_bid)
+                return float(limit)
+            self.diagnostics["winner_upper_fallback"].append(
+                (team, winning_bid, limit))
 
         return winning_bid * multiple
     
@@ -1010,7 +1054,7 @@ class AuctionReplayEngine:
                 if team == winner:
                     summary[team].update({
                         "lower": winning_bid,
-                        "upper": self._winner_upper_bound(winning_bid),
+                        "upper": self._winner_upper_bound(winning_bid, team),
                         "winner": True,
                         "observation_type": "right",
                     })
@@ -1031,7 +1075,7 @@ class AuctionReplayEngine:
                     "previous_bid": info["previous_bid"],
                     "last_bid": info["last_bid"],
                     "lower": winning_bid,
-                    "upper": self._winner_upper_bound(winning_bid),
+                    "upper": self._winner_upper_bound(winning_bid, team),
                     "winner": True,
                     "observation_type": "right",
                 })
@@ -1051,7 +1095,7 @@ class AuctionReplayEngine:
                     "previous_bid": info["previous_bid"],
                     "last_bid": info["last_bid"],
                     "lower": info["last_bid"],
-                    "upper": self._winner_upper_bound(info["last_bid"]),
+                    "upper": self._winner_upper_bound(info["last_bid"], team),
                     "winner": False,
                     "observation_type": "right",
                 })
@@ -1109,7 +1153,7 @@ class AuctionReplayEngine:
                     "previous_bid": info["previous_bid"],
                     "last_bid": lower,
                     "lower": lower,
-                    "upper": self._winner_upper_bound(lower),
+                    "upper": self._winner_upper_bound(lower, team),
                     "winner": False,
                     "observation_type": "right",
                 })
@@ -1141,7 +1185,8 @@ class AuctionReplayEngine:
             # Outbid beyond what the team could pay (review
             # finding L5). Declining a bid it could not afford says
             # nothing about its value, only that it was worth at
-            # least its own last bid: right-censored, like a winner.
+            # least its own last bid and at most what it could pay:
+            # [last bid, max bid), the same shape as a winner's row.
             ################################################
             if getattr(self, "min_squad_size", None) is not None:
                 limit = self.max_bid(team)
@@ -1150,7 +1195,7 @@ class AuctionReplayEngine:
                         "previous_bid": info["previous_bid"],
                         "last_bid": lower,
                         "lower": lower,
-                        "upper": self._winner_upper_bound(lower),
+                        "upper": self._winner_upper_bound(lower, team),
                         "winner": False,
                         "observation_type": "right",
                     })

@@ -642,67 +642,93 @@ def test_L5_explicit_reserve_price_and_sale_check():
 
 
 # ---------------------------------------------------------------------------
-# English auction: a winner's value is only bounded below
+# English auction: a winner's value is bounded by what it could pay, not 2P
 # ---------------------------------------------------------------------------
 
-def _nll(mu, lower, upper, open_upper, open_right=True):
+def _nll(mu, lower, upper, open_upper=False, open_right=False):
     import torch
     from valuation_model.losses import IntervalCensoredLoss
     loss = IntervalCensoredLoss(open_right=open_right)
     t = lambda v: torch.tensor([float(v)])
-    out = loss(mu=t(mu).requires_grad_(), sigma=t(0.3), lower_bid=t(lower),
+    out = loss(mu=t(mu), sigma=t(0.3), lower_bid=t(lower),
                upper_bid=t(upper), open_upper=torch.tensor([open_upper]))
-    return out["loss"].detach()
+    return float(out["loss"])
+
+
+def test_winner_upper_is_the_teams_max_bid():
+    players, bids = _toy_auction()
+    _, t = _replay(players, bids, purse=1000)
+    csk = _row(t, 1, "CSK")
+    # Bought at 35 with a 1000 purse untouched: [35, 1000), not [35, 70).
+    assert (csk["observation_type"], csk["lower"], csk["upper"]) == (
+        "right", 35.0, 1000.0)
+    # Lot 2: RCB has spent nothing yet either.
+    assert _row(t, 2, "RCB")["upper"] == 1000.0
+
+
+def test_winner_upper_uses_the_min_squad_reserve():
+    players, bids = _toy_auction()
+    _, t = _replay(players, bids, purse=1000, min_squad_size=3)
+    # 1000 less (3 - 0 - 1) slots x 20 L (lowest base in the roster).
+    assert _row(t, 1, "CSK")["upper"] == 960.0
+
+
+def test_winner_upper_cap_and_old_multiple():
+    players, bids = _toy_auction()
+    _, capped = _replay(players, bids, purse=1000, winner_upper_cap=5)
+    assert _row(capped, 1, "CSK")["upper"] == 175.0        # min(1000, 5 x 35)
+    _, old = _replay(players, bids, purse=1000, winner_upper="multiple")
+    assert _row(old, 1, "CSK")["upper"] == 70.0             # 2 x 35
+    with pytest.raises(ValueError):
+        _replay(players, bids, winner_upper="open")
+    with pytest.raises(ValueError):
+        _replay(players, bids, winner_upper_cap=1.0)
+
+
+def test_winner_upper_falls_back_when_max_bid_is_not_above_price():
+    players, bids = _reserve_auction()
+    # Reserve 50 a slot: MI's max bid on lot 1 is 100 - 2 x 50 = 0 < 80.
+    engine, t = _replay(players, bids, purse=100, min_squad_size=3,
+                        slot_reserve_price=50)
+    assert _row(t, 1, "MI")["upper"] == 160.0               # 2 x 80
+    assert len(engine.diagnostics["winner_upper_fallback"]) >= 1
+
+
+def test_every_right_row_is_finite():
+    players, bids = _toy_auction()
+    _, t = _replay(players, bids, purse=1000, min_squad_size=3)
+    right = t[t["observation_type"] == "right"]
+    assert len(right) and np.isfinite(right["upper"]).all()
+    assert (right["upper"] > right["lower"]).all()
 
 
 def test_winner_who_valued_8cr_and_paid_2cr_is_not_penalised():
-    # Bought at 200 L (stored placeholder upper 400 L). The model says
-    # this team valued him at 800 L.
+    # Bought at 200 L by a team that could have bid 5000 L. The model
+    # says it valued him at 800 L.
     mu = math.log(800)
-    open_nll = float(_nll(mu, 200, 400, True))
-    capped_nll = float(_nll(mu, 200, 400, True, open_right=False))
-    # Open: P(V >= 200 | median 800, sigma 0.3) ~ 1, so almost no loss.
-    assert open_nll < 1e-3
-    # The old [200, 400) window called the same prediction ~2.3 sigma
-    # wrong and pulled it down.
-    assert capped_nll > 2.0
+    new = _nll(mu, 200, 5000)
+    old = _nll(mu, 200, 400)
+    assert new < 1e-3           # inside [200, 5000): no pull down
+    assert old > 2.0            # [200, 400) called it ~2.3 sigma wrong
+    # ...and the bound is still finite: a runaway prediction is punished.
+    assert _nll(math.log(50000), 200, 5000) > 10
 
 
-def test_open_right_still_punishes_a_winner_valued_below_the_price():
-    import torch
-    mu = torch.tensor([math.log(100.0)], requires_grad=True)
-    from valuation_model.losses import IntervalCensoredLoss
-    out = IntervalCensoredLoss()(mu=mu, sigma=torch.tensor([0.3]),
-                                 lower_bid=torch.tensor([200.0]),
-                                 upper_bid=torch.tensor([400.0]),
-                                 open_upper=torch.tensor([True]))
-    out["loss"].backward()
-    assert float(out["loss"].detach()) > 2.0
-    assert float(mu.grad) < 0          # gradient descent raises mu
-
-
-def test_open_upper_only_touches_right_rows():
-    # An interval row is scored the same with or without the switch.
-    a = float(_nll(math.log(30), 20, 40, False))
-    b = float(_nll(math.log(30), 20, 40, False, open_right=False))
-    assert a == pytest.approx(b)
-
-
-def test_within_interval_ignores_the_placeholder_upper():
-    from src.training import within_interval
-    preds = pd.DataFrame({
-        "predicted_median_value": [800.0, 150.0, 30.0, 50.0],
-        "lower_bid": [200.0, 200.0, 20.0, 20.0],
-        "upper_bid": [400.0, 400.0, 40.0, 40.0],
-        "observation_type": ["right", "right", "interval", "interval"],
-    })
-    assert within_interval(preds).tolist() == [True, False, True, False]
+def test_open_right_is_an_off_by_default_ablation():
+    mu = math.log(50000)
+    # Default: the flag is ignored and the finite bound holds.
+    assert _nll(mu, 200, 5000, open_upper=True) > 10
+    # Ablation on: P(V >= 200) only.
+    assert _nll(mu, 200, 5000, open_upper=True, open_right=True) < 1e-3
+    # Interval rows are unaffected by the switch.
+    assert _nll(math.log(30), 20, 40) == pytest.approx(
+        _nll(math.log(30), 20, 40, open_right=True))
 
 
 def test_runner_up_interval_pins_price_to_second_best():
     # Lot 1 of the toy auction: CSK wins at 35, MI's last bid is 30.
-    # The winner row is open above 35; the runner-up row is
-    # [30, 35 + step), so the price sits at the second-best valuation.
+    # The runner-up row is [30, 35 + step), so the price sits at the
+    # second-best valuation while the winner's row starts at 35.
     players, bids = _toy_auction()
     _, t = _replay(players, bids, bid_increment=lambda x: 5.0)
     csk, mi = _row(t, 1, "CSK"), _row(t, 1, "MI")

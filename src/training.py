@@ -345,17 +345,9 @@ def denormalise_predictions(preds, scale):
 
 
 def within_interval(preds):
-    """
-    Predicted median inside the row's observed interval. A right-censored
-    row has no upper end (open_right_censoring), so only its lower bound
-    is checked.
-    """
+    """Predicted median inside the row's observed [lower, upper]."""
     med = preds["predicted_median_value"]
-    open_upper = (preds["observation_type"] == "right"
-                  if "observation_type" in preds.columns
-                  else pd.Series(False, index=preds.index))
-    return (med >= preds["lower_bid"]) & ((med <= preds["upper_bid"])
-                                          | open_upper)
+    return (med >= preds["lower_bid"]) & (med <= preds["upper_bid"])
 
 
 def unseen_teams(train_df, val_df):
@@ -531,6 +523,8 @@ def build_training_df(
                       if data_cfg.get("bid_increments", True) else None)
     ineligible_rule = data_cfg.get("ineligible_never_bidders", "raise_bound")
     min_squad_size = data_cfg.get("min_squad_size", None)
+    winner_upper = data_cfg.get("winner_upper", "max_bid")
+    winner_upper_cap = data_cfg.get("winner_upper_cap", None)
     if verify_strict is None:
         verify_strict = data_cfg.get("verify_strict", False)
 
@@ -553,6 +547,8 @@ def build_training_df(
             bid_increments=bid_increments,
             ineligible_never_bidders=ineligible_rule,
             min_squad_size=min_squad_size,
+            winner_upper=winner_upper,
+            winner_upper_cap=winner_upper_cap,
         )
         if data_cfg.get("edition_context", False):
             training_df = add_edition_context(training_df, year)
@@ -730,7 +726,7 @@ def run_training_pipeline(
             print(name, "contains NaNs/Infs")
 
     criterion = IntervalCensoredLoss(
-        open_right=config.get("training", {}).get("open_right_censoring", True))
+        open_right=config.get("training", {}).get("open_right_censoring", False))
 
     optimizer = build_optimizer(model)
 
@@ -1216,7 +1212,7 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     )
 
     criterion = IntervalCensoredLoss(
-        open_right=config.get("training", {}).get("open_right_censoring", True))
+        open_right=config.get("training", {}).get("open_right_censoring", False))
 
     optimizer = build_optimizer(model)
 

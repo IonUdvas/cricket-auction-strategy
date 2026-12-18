@@ -88,6 +88,8 @@ DATA_KEYS_AFFECTING_BUILD = (
     "bid_increments",
     "ineligible_never_bidders",
     "min_squad_size",
+    "winner_upper",
+    "winner_upper_cap",
     "edition_context",
 )
 

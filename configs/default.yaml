@@ -142,6 +142,16 @@ data:
   # could not afford the next bid. null turns it off (ablation).
   min_squad_size: 18
 
+  # Upper end of a winner's row (and of any right-censored row). In an
+  # English auction the runner-up sets the price, so a winner may have
+  # valued the player far above it. "max_bid": the most the team could
+  # have bid on that lot (purse less the min-squad reserve), a real and
+  # finite limit. "multiple": the old [P, 2P).
+  winner_upper: max_bid
+  # Optional: also cap at this multiple of the price, upper =
+  # min(max bid, cap x price). null = no cap. Ablate e.g. 2 / 5 / null.
+  winner_upper_cap: null
+
   # Price level across editions (review finding M8). Two options, meant
   # to be ablated against each other:
   #   edition_context: true  adds edition_purse_lakh and edition_is_mega
@@ -176,12 +186,10 @@ training:
   # Set by src.protocol.run_fold(fixed_steps=...); null = use epochs.
   budget_steps: null
 
-  # English auction: the price is set by the runner-up, so a winner's
-  # (and an RTM-displaced or matched team's) value is only known to be
-  # AT LEAST the price. true scores those rows as P(V >= price), with no
-  # upper end. false is the old finite [price, 2 x price) window, kept
-  # for the ablation.
-  open_right_censoring: true
+  # Score right-censored rows as P(V >= lower) with no upper end.
+  # Off: unbounded rows let mu run away. data.winner_upper bounds
+  # them instead. Kept only as an ablation.
+  open_right_censoring: false
 
   # Cap on the class-balanced training weights, as max/min ratio
   # (review finding L8). null = uncapped (~27x); 10 is the ablation.
