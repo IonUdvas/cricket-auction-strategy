@@ -6,7 +6,7 @@ byte of data comes from a Kaggle Dataset mounted read-only under
 /kaggle/input, or from /kaggle/working when it was built earlier in the same
 session.  This module is the only place that knows how to find any of it.
 
-Two datasets are required, one is optional, and one directory is written:
+Two datasets are required, two inputs are optional, and one directory is written:
 
     inputs      udvasbasak2/ipl-auction-model-inputs          REQUIRED
                 Every source byte this project owns:
@@ -28,6 +28,13 @@ Two datasets are required, one is optional, and one directory is written:
                 the zips in `inputs` (no Major League Tournament at all, and
                 several hundred fewer recent matches), so building from it
                 would quietly shrink the delivery table.
+
+    venue_impact
+                OUTPUT of the venue-impact feed notebook, attached to the
+                training notebook as a notebook data source (Add Input ->
+                Notebooks).  OPTIONAL: read only when data.venue_impact.enabled.
+                    venue_impact/ player_venue_impact.parquet,
+                                  cape_match_lines.parquet, manifest.json
 
     /kaggle/working
                 Session scratch, and where the two BUILT artifacts live:
@@ -133,6 +140,15 @@ DATASETS = {
         "slug": "rhitankar21/t20-data-for-auction-project",
         "marker": "hawkeye_ipl2026",
         "holds": "IPL 2026 Hawkeye ball tracking (optional)",
+        "required": False,
+    },
+    # Not a dataset but a notebook's output: Kaggle mounts an attached
+    # notebook under /kaggle/input like a dataset, so it is found the same
+    # way, by its folder name.
+    "venue_impact": {
+        "slug": "the venue-impact feed notebook (Add Input -> Notebooks)",
+        "marker": "venue_impact",
+        "holds": "per-auction player x venue Impact (optional)",
         "required": False,
     },
 }
@@ -558,6 +574,19 @@ def cricsheet_sources(required=True):
 def hawkeye_dir(required=False):
     """The IPL 2026 Hawkeye ball-tracking feed.  Optional; nothing reads it yet."""
     return find_dir("hawkeye_ipl2026", required=required, dataset="hawkeye")
+
+
+def venue_impact_dir(required=False):
+    """
+    The venue-impact feed notebook's output folder.
+
+    Optional: only data.venue_impact.enabled reads it.  `contains=` for the
+    same reason as bbb_dir -- an empty or half-written folder of that name in
+    /kaggle/working must not shadow the attached one.
+    """
+    return find_dir("venue_impact", required=required,
+                    contains="player_venue_impact.parquet",
+                    dataset="venue_impact")
 
 
 # ---------------------------------------------------------------------------
