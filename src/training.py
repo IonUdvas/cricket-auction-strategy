@@ -338,12 +338,24 @@ def denormalise_predictions(preds, scale):
     out["actual_reference_value"] = ref
     out["within_3sigma_band"] = ((ref >= out["predicted_band_low"])
                                  & (ref <= out["predicted_band_high"]))
-    out["within_interval"] = (
-        (out["predicted_median_value"] >= out["lower_bid"])
-        & (out["predicted_median_value"] <= out["upper_bid"]))
+    out["within_interval"] = within_interval(out)
     out.attrs = dict(preds.attrs)
     out.attrs["price_normalisation"] = "purse"
     return out
+
+
+def within_interval(preds):
+    """
+    Predicted median inside the row's observed interval. A right-censored
+    row has no upper end (open_right_censoring), so only its lower bound
+    is checked.
+    """
+    med = preds["predicted_median_value"]
+    open_upper = (preds["observation_type"] == "right"
+                  if "observation_type" in preds.columns
+                  else pd.Series(False, index=preds.index))
+    return (med >= preds["lower_bid"]) & ((med <= preds["upper_bid"])
+                                          | open_upper)
 
 
 def unseen_teams(train_df, val_df):
@@ -717,7 +729,8 @@ def run_training_pipeline(
         if not torch.isfinite(p).all():
             print(name, "contains NaNs/Infs")
 
-    criterion = IntervalCensoredLoss()
+    criterion = IntervalCensoredLoss(
+        open_right=config.get("training", {}).get("open_right_censoring", True))
 
     optimizer = build_optimizer(model)
 
@@ -1202,7 +1215,8 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         f"{n_params / max(n_informative, 1):.1f} params per informative row"
     )
 
-    criterion = IntervalCensoredLoss()
+    criterion = IntervalCensoredLoss(
+        open_right=config.get("training", {}).get("open_right_censoring", True))
 
     optimizer = build_optimizer(model)
 

@@ -218,6 +218,14 @@ class IPLAuctionDataset(Dataset):
             dtype=torch.long,
         )
 
+        # Rows with no upper end (review: English-auction winners). The
+        # stored upper of a "right" row is a reporting placeholder
+        # (2 x price); the loss ignores it under open_right.
+        self.open_upper = torch.tensor(
+            (self.training_df["observation_type"] == "right").to_numpy(),
+            dtype=torch.bool,
+        )
+
         ########################################################
         # Class-balanced sample weights
         #
@@ -421,6 +429,9 @@ class IPLAuctionDataset(Dataset):
 
             "observation_type":
                 self.observation_type[idx],
+
+            "open_upper":
+                self.open_upper[idx],
 
             "weight":
                 self.sample_weight[idx],

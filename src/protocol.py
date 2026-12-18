@@ -453,9 +453,13 @@ def seed_ensemble(results):
                                                  None, 700.0))
     out["predicted_band_low"] = np.exp(np.clip(mu - 3 * sigma, -700, 700))
     out["predicted_band_high"] = np.exp(np.clip(mu + 3 * sigma, -700, 700))
+    # Right-censored rows have no upper end (open_right_censoring).
+    open_upper = (out["observation_type"] == "right"
+                  if "observation_type" in out.columns else False)
     out["within_interval"] = (
         (out["predicted_median_value"] >= out["lower_bid"])
-        & (out["predicted_median_value"] <= out["upper_bid"]))
+        & ((out["predicted_median_value"] <= out["upper_bid"])
+           | open_upper))
     if "actual_reference_value" in out.columns:
         ref = out["actual_reference_value"]
         out["within_3sigma_band"] = ((ref >= out["predicted_band_low"])

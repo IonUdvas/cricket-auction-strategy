@@ -639,3 +639,111 @@ def test_L5_explicit_reserve_price_and_sale_check():
     # MI paid 80 with a max bid of 100 - 2 * 50 = 0: counted, not fixed.
     assert engine._reserve_price() == 50.0
     assert len(engine.diagnostics["winner_over_max_bid"]) == 1
+
+
+# ---------------------------------------------------------------------------
+# English auction: a winner's value is only bounded below
+# ---------------------------------------------------------------------------
+
+def _nll(mu, lower, upper, open_upper, open_right=True):
+    import torch
+    from valuation_model.losses import IntervalCensoredLoss
+    loss = IntervalCensoredLoss(open_right=open_right)
+    t = lambda v: torch.tensor([float(v)])
+    out = loss(mu=t(mu).requires_grad_(), sigma=t(0.3), lower_bid=t(lower),
+               upper_bid=t(upper), open_upper=torch.tensor([open_upper]))
+    return out["loss"].detach()
+
+
+def test_winner_who_valued_8cr_and_paid_2cr_is_not_penalised():
+    # Bought at 200 L (stored placeholder upper 400 L). The model says
+    # this team valued him at 800 L.
+    mu = math.log(800)
+    open_nll = float(_nll(mu, 200, 400, True))
+    capped_nll = float(_nll(mu, 200, 400, True, open_right=False))
+    # Open: P(V >= 200 | median 800, sigma 0.3) ~ 1, so almost no loss.
+    assert open_nll < 1e-3
+    # The old [200, 400) window called the same prediction ~2.3 sigma
+    # wrong and pulled it down.
+    assert capped_nll > 2.0
+
+
+def test_open_right_still_punishes_a_winner_valued_below_the_price():
+    import torch
+    mu = torch.tensor([math.log(100.0)], requires_grad=True)
+    from valuation_model.losses import IntervalCensoredLoss
+    out = IntervalCensoredLoss()(mu=mu, sigma=torch.tensor([0.3]),
+                                 lower_bid=torch.tensor([200.0]),
+                                 upper_bid=torch.tensor([400.0]),
+                                 open_upper=torch.tensor([True]))
+    out["loss"].backward()
+    assert float(out["loss"].detach()) > 2.0
+    assert float(mu.grad) < 0          # gradient descent raises mu
+
+
+def test_open_upper_only_touches_right_rows():
+    # An interval row is scored the same with or without the switch.
+    a = float(_nll(math.log(30), 20, 40, False))
+    b = float(_nll(math.log(30), 20, 40, False, open_right=False))
+    assert a == pytest.approx(b)
+
+
+def test_within_interval_ignores_the_placeholder_upper():
+    from src.training import within_interval
+    preds = pd.DataFrame({
+        "predicted_median_value": [800.0, 150.0, 30.0, 50.0],
+        "lower_bid": [200.0, 200.0, 20.0, 20.0],
+        "upper_bid": [400.0, 400.0, 40.0, 40.0],
+        "observation_type": ["right", "right", "interval", "interval"],
+    })
+    assert within_interval(preds).tolist() == [True, False, True, False]
+
+
+def test_runner_up_interval_pins_price_to_second_best():
+    # Lot 1 of the toy auction: CSK wins at 35, MI's last bid is 30.
+    # The winner row is open above 35; the runner-up row is
+    # [30, 35 + step), so the price sits at the second-best valuation.
+    players, bids = _toy_auction()
+    _, t = _replay(players, bids, bid_increment=lambda x: 5.0)
+    csk, mi = _row(t, 1, "CSK"), _row(t, 1, "MI")
+    assert csk["observation_type"] == "right" and csk["lower"] == 35.0
+    assert (mi["observation_type"], mi["lower"], mi["upper"]) == (
+        "interval", 30.0, 40.0)
+
+
+def test_training_loop_passes_open_upper_to_the_loss():
+    torch = pytest.importorskip("torch")
+    from valuation_model import training as vt
+
+    seen = []
+
+    class Spy(torch.nn.Module):
+        def forward(self, **kw):
+            seen.append(kw.get("open_upper"))
+            mu = kw["mu"].squeeze(-1)
+            return {"loss": (mu ** 2).mean()}
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, *args):
+            n = args[0].shape[0]
+            return {"mu_effective": self.w.expand(n, 1),
+                    "sigma": torch.ones(n, 1)}
+
+    n = 2
+    batch = {"player_features": torch.zeros(n, 1),
+             "role_features": torch.zeros(n, 1),
+             "team": torch.zeros(n, dtype=torch.long),
+             "team_state": torch.zeros(n, 1),
+             "auction_state": torch.zeros(n, 1),
+             "lower_bid": torch.ones(n), "upper_bid": torch.ones(n) * 2,
+             "observation_type": torch.zeros(n, dtype=torch.long),
+             "weight": torch.ones(n),
+             "open_upper": torch.tensor([True, False])}
+    model = Model()
+    vt.train_one_epoch(model, [batch], Spy(),
+                       torch.optim.SGD(model.parameters(), lr=0.1), "cpu")
+    assert seen and seen[0].tolist() == [True, False]

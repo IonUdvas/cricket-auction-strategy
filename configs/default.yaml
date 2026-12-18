@@ -176,6 +176,13 @@ training:
   # Set by src.protocol.run_fold(fixed_steps=...); null = use epochs.
   budget_steps: null
 
+  # English auction: the price is set by the runner-up, so a winner's
+  # (and an RTM-displaced or matched team's) value is only known to be
+  # AT LEAST the price. true scores those rows as P(V >= price), with no
+  # upper end. false is the old finite [price, 2 x price) window, kept
+  # for the ablation.
+  open_right_censoring: true
+
   # Cap on the class-balanced training weights, as max/min ratio
   # (review finding L8). null = uncapped (~27x); 10 is the ablation.
   max_weight_ratio: null

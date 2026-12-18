@@ -70,6 +70,7 @@ def train_one_epoch(
             upper_bid=batch["upper_bid"],
             observation_type=batch["observation_type"],
             weight=batch["weight"],
+            open_upper=batch.get("open_upper"),
         )
 
         loss = stats["loss"]
@@ -181,6 +182,7 @@ def validate_one_epoch(
             upper_bid=batch["upper_bid"],
             observation_type=batch["observation_type"],
             weight=batch["weight"],
+            open_upper=batch.get("open_upper"),
         )
 
         ########################################################
@@ -443,9 +445,13 @@ def evaluate_predictions(
 
     # Did the predicted median valuation fall inside the observed
     # (lower, upper) bid interval for that team/player?
+    # A right-censored row ("right") has no upper end: the stored upper
+    # (2 x price) is a placeholder, so only the lower bound is checked.
+    open_upper = (dataset.training_df["observation_type"] == "right").to_numpy()
     comparison["within_interval"] = (
         (comparison["predicted_median_value"] >= comparison["lower_bid"])
-        & (comparison["predicted_median_value"] <= comparison["upper_bid"])
+        & ((comparison["predicted_median_value"] <= comparison["upper_bid"])
+           | open_upper)
     )
 
     # For rows where the team actually won the player, this is a
