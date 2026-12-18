@@ -51,9 +51,12 @@ so `compare()` and any table you already have stay directly comparable.
 from __future__ import annotations
 
 import copy
+import glob
+import hashlib
 import json
 import os
 import random
+import subprocess
 import time
 
 import numpy as np
@@ -82,7 +85,70 @@ DATA_KEYS_AFFECTING_BUILD = (
     "max_role_cardinality",
     "drop_role_identity_columns",
     "drop_role_leaky_columns",
+    "bid_increments",
+    "ineligible_never_bidders",
+    "min_squad_size",
+    "winner_upper",
+    "winner_upper_cap",
+    "edition_context",
 )
+
+
+def frame_fingerprint(frame):
+    """Content hash of a DataFrame (shape, columns and every value)."""
+    if frame is None or frame is False:
+        return repr(frame)
+    h = hashlib.md5()
+    h.update(repr((frame.shape, tuple(map(str, frame.columns)))).encode())
+    h.update(pd.util.hash_pandas_object(
+        frame.astype(str), index=False).to_numpy().tobytes())
+    return h.hexdigest()[:16]
+
+
+def file_fingerprint(path):
+    """size + mtime of a file, or None when it does not exist."""
+    if not path or not isinstance(path, str) or not os.path.exists(path):
+        return None
+    st = os.stat(path)
+    return f"{st.st_size}:{int(st.st_mtime)}"
+
+
+def code_version():
+    """
+    The repo commit, or a hash of the pipeline's source when there is no
+    git (an offline copy). A build cached under one version of the code
+    is not reused under another.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        sha = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"],
+                             capture_output=True, text=True,
+                             timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", root, "status", "--porcelain",
+                                "--untracked-files=no"],
+                               capture_output=True, text=True,
+                               timeout=10).stdout.strip()
+        if sha and not dirty:
+            return sha
+    except Exception:
+        pass
+    h = hashlib.md5()
+    for sub in ("input_creation_2", "src", "valuation_model"):
+        for path in sorted(glob.glob(os.path.join(root, sub, "**", "*.py"),
+                                     recursive=True)):
+            h.update(path[len(root):].encode())
+            with open(path, "rb") as fh:
+                h.update(fh.read())
+    return "src-" + h.hexdigest()[:16]
+
+
+def kwargs_fingerprint(kwargs):
+    """A stable identity for stage-1 keyword arguments, frames included."""
+    parts = {}
+    for k, v in sorted((kwargs or {}).items()):
+        parts[k] = (frame_fingerprint(v) if isinstance(v, pd.DataFrame)
+                    else repr(v))
+    return json.dumps(parts, sort_keys=True)
 
 
 def _build_key(pipeline_kwargs, cfg):
@@ -98,13 +164,12 @@ def _build_key(pipeline_kwargs, cfg):
         "bid_template": pipeline_kwargs.get("bid_template"),
         "data": {k: data_cfg.get(k) for k in DATA_KEYS_AFFECTING_BUILD},
     }
-    # The role table is derived from player_role_df, so its COLUMNS matter.
-    # Its contents are a fixed curated table; if you edit it mid-sweep, clear
-    # the cache yourself. Hashing 700 rows on every lookup is not worth it.
+    # The role table's CONTENTS, not just its columns: an ablation that
+    # zeroes tags keeps the shape and changes every value (review M6).
+    # Hashing ~800 rows costs milliseconds.
     role_df = pipeline_kwargs.get("player_role_df")
     if role_df is not None:
-        parts["role_columns"] = tuple(role_df.columns)
-        parts["role_nrows"] = len(role_df)
+        parts["role_table"] = frame_fingerprint(role_df)
 
     # archetype_df switches the engine between the legacy three role
     # counters and the twelve-archetype supply/demand/scarcity block, so
@@ -119,7 +184,19 @@ def _build_key(pipeline_kwargs, cfg):
     elif arch_df is None:
         parts["archetypes"] = "default"
     else:
-        parts["archetypes"] = (tuple(arch_df.columns), len(arch_df))
+        parts["archetypes"] = frame_fingerprint(arch_df)
+
+    # The inputs themselves and the code that builds from them.
+    years = sorted(set(parts["years"][0]) | set(parts["years"][1]))
+    files = {}
+    for name in ("player_template", "bid_template"):
+        template = pipeline_kwargs.get(name)
+        if isinstance(template, str):
+            files[name] = [file_fingerprint(template.format(year=y))
+                           for y in years]
+    files["resolution"] = file_fingerprint(pipeline_kwargs.get("resolution"))
+    parts["files"] = files
+    parts["code"] = code_version()
 
     # The winner censoring interval is [P, k*P), and k is a module
     # global on the replay engine rather than a config key -- so it

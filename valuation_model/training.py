@@ -70,6 +70,7 @@ def train_one_epoch(
             upper_bid=batch["upper_bid"],
             observation_type=batch["observation_type"],
             weight=batch["weight"],
+            open_upper=batch.get("open_upper"),
         )
 
         loss = stats["loss"]
@@ -181,6 +182,7 @@ def validate_one_epoch(
             upper_bid=batch["upper_bid"],
             observation_type=batch["observation_type"],
             weight=batch["weight"],
+            open_upper=batch.get("open_upper"),
         )
 
         ########################################################
@@ -331,6 +333,9 @@ def evaluate_predictions(
 
     metadata_columns = [
         c for c in [
+            # playerId groups one lot's rows across teams, which the
+            # clearing-price metrics in src.experiments need.
+            "playerId",
             "playerName",
             "team",
             "role",

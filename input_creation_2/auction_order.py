@@ -20,13 +20,17 @@ purse has already been drained by the cheap ones, and teams overdraw.
 
 Order of preference:
 
-  1. an explicit ordering column, when the file has one and it passes
-  2. reverse-of-file, if it passes and forward does not
-  3. file order, if it passes and reverse does not
+  1. an explicit ordering column (lot number, timestamp), read in
+     whichever direction leaves fewer unaffordable bids; ascending on
+     a tie. Rows whose timestamp is stale are then re-placed.
+  2. without one, file order or its reverse, by the same test; the
+     reverse (the historical assumption) on a tie, with a warning.
 
-If both directions pass, the file's own ordering column decides, and
-without one the reverse is kept -- with a warning, because at that
-point it is still just the old assumption.
+The test that decides is `_bid_infeasibility`: every recorded bid must
+be affordable from what the bidding team still holds at that lot. The
+cumulative purse test (`_overdraft`) described above turned out never to
+discriminate -- see resolve_auction_order -- and is kept only as a check
+that the prices themselves fit the purse.
 """
 
 import numpy as np
@@ -110,166 +114,193 @@ def _monotone_fraction(values):
     return float(np.mean(np.diff(arr) >= 0))
 
 
-def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None):
+# Statuses settled before the first lot: their spend comes off the purse up
+# front, wherever the row happens to sit in the file.
+PREAUCTION_STATUSES = ("RETAINED", "TRADED", "DRAFTED")
+AUCTION_PAID_STATUSES = ("SOLD", "RTM")
+
+# Stale-timestamp repairs per auction. Was 6, which left known
+# mis-placed lots (Deepak Chahar, Akash Deep) in place on the last run.
+DEFAULT_MAX_REPAIRS = 20
+
+
+def _sorted_by(player_df, key):
+    return (
+        player_df.assign(_k=np.asarray(key))
+        .sort_values("_k", kind="mergesort")
+        .drop(columns="_k")
+        .reset_index(drop=True)
+    )
+
+
+def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None,
+                          max_repairs=DEFAULT_MAX_REPAIRS):
     """
     Return (ordered_frame, decision_dict).
 
     `decision_dict` records what was chosen and why, so the choice
     shows up in the build log rather than being a silent assumption.
+
+    The direction test is `_bid_infeasibility` whenever the bid ladder
+    is given: the shortfall, summed over every bid, between what a team
+    bid and what it still held at that point. It is order-sensitive.
+    `_overdraft` (cumulative spend against the purse) is not -- no
+    team's TOTAL spend exceeds its purse in any order, so it is 0 for
+    every permutation and used to decide nothing (review finding M1).
+    It is still computed and reported, as a check on the PRICES.
+
+    Without a bid ladder the old purse-overdraft rules apply unchanged.
     """
 
     forward = player_df.reset_index(drop=True)
     reverse = player_df.iloc[::-1].reset_index(drop=True)
 
-    over_forward = _overdraft(forward, max_purse)
-    over_reverse = _overdraft(reverse, max_purse)
-
     decision = {
-        "overdraft_file_order": over_forward,
-        "overdraft_reversed": over_reverse,
+        "overdraft_file_order": _overdraft(forward, max_purse),
+        "overdraft_reversed": _overdraft(reverse, max_purse),
         "candidate_columns": [],
         "method": None,
         "column": None,
         "warning": None,
     }
 
+    have_bids = bid_df is not None and len(bid_df) > 0
+
+    def _report(chosen):
+        worst = min(decision["overdraft_file_order"], decision["overdraft_reversed"])
+        if worst > 0 and not decision["warning"]:
+            decision["warning"] = (
+                f"total spend overdraws the purse of {max_purse} in BOTH "
+                f"directions (best {worst:.0f}); the prices or the purse "
+                f"constant are wrong, whatever the order."
+            )
+        if verbose:
+            print(f"  auction order: {decision['method']}", end="")
+            if decision["column"]:
+                print(f" (column {decision['column']!r})", end="")
+            if "bid_infeasibility" in decision:
+                print(f" | bid infeasibility {decision['bid_infeasibility']:.0f}",
+                      end="")
+            print()
+            if decision["warning"]:
+                print(f"    WARNING: {decision['warning']}")
+        return chosen, decision
+
     # ------------------------------------------------------------------
-    # 1. An explicit ordering column, if the file has one that works.
+    # 1. An explicit ordering column, if the file has one.
     # ------------------------------------------------------------------
 
     for col, key in _candidate_order_columns(player_df):
 
-        ascending_frame = (
-            player_df.assign(_k=key.to_numpy())
-            .sort_values("_k", kind="mergesort")
-            .drop(columns="_k")
-            .reset_index(drop=True)
-        )
+        n_distinct = int(pd.Series(key).nunique())
+        asc = _sorted_by(player_df, key.to_numpy())
+        desc = asc.iloc[::-1].reset_index(drop=True)
 
-        descending_frame = ascending_frame.iloc[::-1].reset_index(drop=True)
-
-        over_asc = _overdraft(ascending_frame, max_purse)
-        over_desc = _overdraft(descending_frame, max_purse)
-
-        decision["candidate_columns"].append(
-            {
-                "column": col,
-                "distinct": int(pd.Series(key).nunique()),
-                "already_sorted": round(_monotone_fraction(key), 3),
-                "overdraft_ascending": over_asc,
-                "overdraft_descending": over_desc,
-            }
-        )
+        entry = {
+            "column": col,
+            "distinct": n_distinct,
+            "already_sorted": round(_monotone_fraction(key), 3),
+            "overdraft_ascending": _overdraft(asc, max_purse),
+            "overdraft_descending": _overdraft(desc, max_purse),
+        }
+        if have_bids:
+            entry["infeasibility_ascending"] = _bid_infeasibility(
+                asc, bid_df, max_purse)
+            entry["infeasibility_descending"] = _bid_infeasibility(
+                desc, bid_df, max_purse)
+        decision["candidate_columns"].append(entry)
 
         # A usable key must order nearly every player distinctly --
         # a "set number" with 12 values groups lots, it does not
         # sequence them, and sorting by it shuffles within each set.
-        if pd.Series(key).nunique() < 0.9 * len(player_df):
+        if n_distinct < 0.9 * len(player_df):
             continue
 
-        if over_asc == 0:
-            decision.update(method="column_ascending", column=col)
+        decision["column"] = col
 
-            ####################################################
-            # `_overdraft` returning 0 does NOT mean this order
-            # is right -- it returns 0 for every permutation
-            # (see _bid_infeasibility). Check the order-sensitive
-            # constraint, and repair rows whose timestamp puts
-            # them outside the auction window entirely.
-            ####################################################
-            if bid_df is not None:
-                sorted_key = (
-                    pd.Series(key.to_numpy())
-                    .sort_values(kind="mergesort")
-                    .to_numpy()
+        if not have_bids:
+            # Legacy rule: the purse test, which can only reject a
+            # direction when the prices themselves overdraw.
+            if entry["overdraft_ascending"] == 0 or (
+                    entry["overdraft_ascending"] <= entry["overdraft_descending"]):
+                decision["method"] = "column_ascending"
+                return _report(asc)
+            decision["method"] = "column_descending"
+            return _report(desc)
+
+        # Ascending wins ties: a timestamp or lot number read forwards
+        # is the natural reading of the column.
+        if entry["infeasibility_descending"] < entry["infeasibility_ascending"]:
+            chosen, direction = desc, "descending"
+            before = entry["infeasibility_descending"]
+            sorted_key = np.sort(key.to_numpy())[::-1]
+        else:
+            chosen, direction = asc, "ascending"
+            before = entry["infeasibility_ascending"]
+            sorted_key = np.sort(key.to_numpy())
+        decision["method"] = f"column_{direction}"
+        decision["bid_infeasibility"] = before
+
+        if before > 0:
+            repaired, info = repair_stale_order(
+                chosen, bid_df, max_purse, sorted_key,
+                verbose=verbose, max_repairs=max_repairs,
+            )
+            after = _bid_infeasibility(repaired, bid_df, max_purse)
+            decision["stale_repair"] = info
+            decision["bid_infeasibility_after"] = after
+            if after < before:
+                decision["method"] = f"column_{direction}_repaired"
+                decision["bid_infeasibility"] = after
+                chosen = repaired
+            if after > 0:
+                decision["warning"] = (
+                    f"{after:.0f} lakh of bids remain unaffordable after "
+                    f"repair; team_state around those lots is approximate."
                 )
-                before = _bid_infeasibility(
-                    ascending_frame, bid_df, max_purse)
-                decision["bid_infeasibility"] = before
-
-                if before > 0:
-                    repaired, info = repair_stale_order(
-                        ascending_frame, bid_df, max_purse,
-                        sorted_key, verbose=verbose,
-                    )
-                    after = _bid_infeasibility(
-                        repaired, bid_df, max_purse)
-                    decision["bid_infeasibility_after"] = after
-                    decision["stale_repair"] = info
-                    if after < before:
-                        decision.update(
-                            method="column_ascending_repaired")
-                        return repaired, decision
-
-            return ascending_frame, decision
-
-        if over_desc == 0:
-            decision.update(method="column_descending", column=col)
-            return descending_frame, decision
-
-        # Neither direction of this column clears the purse test.
-        #
-        # That is NOT a reason to discard the column. The purse test is
-        # a statement about prices; an explicit lot number is a
-        # statement about order, and the two fail independently. If the
-        # price column is corrupt -- duplicated sale prices, a mis-join,
-        # a wrong purse constant -- every ordering will overdraw, and
-        # falling through to "reverse the file and hope" throws away the
-        # one piece of hard evidence the file actually contains.
-        #
-        # So keep the column, take whichever direction overdraws less,
-        # and say plainly that the prices are the thing to fix.
-        best_frame, best_over, direction = (
-            (ascending_frame, over_asc, "ascending")
-            if over_asc <= over_desc
-            else (descending_frame, over_desc, "descending")
-        )
-
-        decision.update(
-            method=f"column_{direction}_unverified",
-            column=col,
-            warning=(
-                f"ordering taken from {col!r} ({direction}), but no "
-                f"ordering of this auction satisfies the purse "
-                f"constraint (best overdraft {best_over:.0f} against a "
-                f"purse of {max_purse}). The order is probably right and "
-                f"the PRICES are probably wrong -- check auctionPrice "
-                f"and the purse constant before trusting team_state."
-            ),
-        )
-
-        if verbose:
-            print(f"  auction order: {decision['method']} ({col!r})")
-            print(f"    WARNING: {decision['warning']}")
-
-        return best_frame, decision
+        return _report(chosen)
 
     # ------------------------------------------------------------------
-    # 2/3. Fall back to direction, decided by the purse test.
+    # 2. No usable column: pick a direction of the file itself.
     # ------------------------------------------------------------------
+
+    if have_bids:
+        inf_fwd = _bid_infeasibility(forward, bid_df, max_purse)
+        inf_rev = _bid_infeasibility(reverse, bid_df, max_purse)
+        decision.update(infeasibility_file_order=inf_fwd,
+                        infeasibility_reversed=inf_rev)
+        if inf_fwd < inf_rev:
+            decision["method"] = "file_order"
+            decision["bid_infeasibility"] = inf_fwd
+            chosen = forward
+        else:
+            decision["method"] = "reversed_file_order"
+            decision["bid_infeasibility"] = inf_rev
+            chosen = reverse
+            if inf_fwd == inf_rev:
+                decision["warning"] = (
+                    "both directions are equally feasible against the bid "
+                    "ladder; keeping the historical reversal. Add an explicit "
+                    "lot-number or timestamp column to settle this."
+                )
+        return _report(chosen)
+
+    over_forward = decision["overdraft_file_order"]
+    over_reverse = decision["overdraft_reversed"]
 
     if over_reverse == 0 and over_forward > 0:
         decision["method"] = "reversed_file_order"
         chosen = reverse
-
     elif over_forward == 0 and over_reverse > 0:
         decision["method"] = "file_order"
-        decision["warning"] = (
-            "file order passes the purse test and the reverse does not, "
-            "so this file is NOT newest-first -- the engine's historical "
-            "iloc[::-1] would have replayed it backwards"
-        )
         chosen = forward
-
     elif over_forward == 0 and over_reverse == 0:
         decision["method"] = "reversed_file_order"
         decision["warning"] = (
-            "both directions satisfy the purse constraint, so it cannot "
-            "distinguish them; keeping the historical reversal. Add an "
-            "explicit lot-number or timestamp column to settle this."
+            "no bid ladder given and the purse test cannot distinguish the "
+            "two directions; keeping the historical reversal."
         )
         chosen = reverse
-
     else:
         decision["method"] = "reversed_file_order"
         decision["warning"] = (
@@ -281,15 +312,7 @@ def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None):
         )
         chosen = reverse if over_reverse <= over_forward else forward
 
-    if verbose:
-        print(f"  auction order: {decision['method']}", end="")
-        if decision["column"]:
-            print(f" (column {decision['column']!r})", end="")
-        print()
-        if decision["warning"]:
-            print(f"    WARNING: {decision['warning']}")
-
-    return chosen, decision
+    return _report(chosen)
 
 
 def describe_order_candidates(player_df, max_purse):
@@ -322,6 +345,49 @@ def describe_order_candidates(player_df, max_purse):
 # Order-sensitive validity: can every recorded bid actually be paid for?
 # ---------------------------------------------------------------------------
 
+def _purse_walk(frame, bid_df, max_purse, team_col="playsForTeam",
+                price_col="auctionPrice", status_col="auctionStatus"):
+    """
+    Replay `frame` top to bottom and yield, per row, the total shortfall
+    of the bids placed on that lot: sum over bidding teams of
+    max(0, highest bid - purse held at that point).
+
+    Pre-auction spend (RETAINED, TRADED, DRAFTED) comes off every purse
+    BEFORE the first lot, wherever those rows sit in the file. They are
+    settled before the auction starts; charging them at their file
+    position (and DRAFTED never, as before) left teams holding money
+    they had already committed.
+    """
+    need = _bid_requirements(bid_df)
+
+    purse = {}
+    for t in set(frame[team_col].dropna()) | {
+            t for v in need.values() for t, _ in v}:
+        purse[t] = float(max_purse)
+
+    status = frame[status_col].astype(str).str.upper().to_numpy()
+    prices = pd.to_numeric(frame[price_col], errors="coerce").to_numpy()
+    teams = frame[team_col].to_numpy()
+    pids = (frame["playerId"].to_numpy() if "playerId" in frame.columns
+            else np.full(len(frame), None))
+
+    pre = np.isin(status, PREAUCTION_STATUSES)
+    for i in np.flatnonzero(pre):
+        if teams[i] in purse and prices[i] == prices[i]:
+            purse[teams[i]] -= float(prices[i])
+
+    paid = np.isin(status, AUCTION_PAID_STATUSES)
+    for i in range(len(frame)):
+        short = 0.0
+        if not pre[i]:
+            for team, amount in need.get(pids[i], ()):
+                if team in purse and purse[team] < amount - 1e-9:
+                    short += amount - purse[team]
+            if paid[i] and teams[i] in purse and prices[i] == prices[i]:
+                purse[teams[i]] -= float(prices[i])
+        yield short
+
+
 def _bid_infeasibility(frame, bid_df, max_purse, team_col="playsForTeam",
                        price_col="auctionPrice", status_col="auctionStatus"):
     """
@@ -343,34 +409,8 @@ def _bid_infeasibility(frame, bid_df, max_purse, team_col="playsForTeam",
     """
     if bid_df is None or not len(bid_df):
         return 0.0
-
-    need = _bid_requirements(bid_df)
-
-    purse = {}
-    for t in set(frame[team_col].dropna()) | {
-            t for v in need.values() for t, _ in v}:
-        purse[t] = float(max_purse)
-
-    paid = frame[status_col].astype(str).str.upper().isin(
-        ["SOLD", "RTM", "RETAINED", "TRADED"])
-
-    shortfall = 0.0
-    import pandas as _pd
-
-    for row, is_paid in zip(frame.itertuples(index=False), paid):
-        pid_ = getattr(row, "playerId", None)
-        for team, amount in need.get(pid_, ()):
-            if team in purse and purse[team] < amount:
-                shortfall += amount - purse[team]
-        if is_paid:
-            price = _pd.to_numeric(
-                _pd.Series([getattr(row, price_col, None)]),
-                errors="coerce").iloc[0]
-            team = getattr(row, team_col, None)
-            if team in purse and price == price:
-                purse[team] -= float(price)
-
-    return float(shortfall)
+    return float(sum(_purse_walk(frame, bid_df, max_purse, team_col,
+                                 price_col, status_col)))
 
 
 def _stale_timestamp_mask(key, window_days=4.0):
@@ -407,7 +447,7 @@ def _stale_timestamp_mask(key, window_days=4.0):
 
 
 def repair_stale_order(frame, bid_df, max_purse, key, window_days=4.0,
-                       verbose=True, max_repairs=6):
+                       verbose=True, max_repairs=DEFAULT_MAX_REPAIRS):
     """
     Re-place rows whose ordering timestamp is outside the auction window.
 
@@ -519,35 +559,13 @@ def _infeasible_player_mask(frame, bid_df, max_purse,
     Same walk as `_bid_infeasibility`, but it attributes the shortfall to
     the lot rather than summing it, so the repair knows which rows to move.
     """
-    import numpy as _np
-    import pandas as _pd
-
-    out = _np.zeros(len(frame), dtype=bool)
     if bid_df is None or not len(bid_df):
-        return out
-
-    need = _bid_requirements(bid_df)
-
-    purse = {}
-    for t in set(frame[team_col].dropna()) | {
-            t for v in need.values() for t, _ in v}:
-        purse[t] = float(max_purse)
-
-    paid = frame[status_col].astype(str).str.upper().isin(
-        ["SOLD", "RTM", "RETAINED", "TRADED"]).to_numpy()
-    prices = _pd.to_numeric(frame[price_col], errors="coerce").to_numpy()
-    teams = frame[team_col].to_numpy()
-    pids = (frame["playerId"].to_numpy() if "playerId" in frame.columns
-            else _np.full(len(frame), None))
-
-    for i in range(len(frame)):
-        for team, amount in need.get(pids[i], ()):
-            if team in purse and purse[team] < amount - 1e-9:
-                out[i] = True
-        if paid[i] and teams[i] in purse and prices[i] == prices[i]:
-            purse[teams[i]] -= float(prices[i])
-
-    return out
+        return np.zeros(len(frame), dtype=bool)
+    return np.fromiter(
+        (s > 0 for s in _purse_walk(frame, bid_df, max_purse, team_col,
+                                    price_col, status_col)),
+        dtype=bool, count=len(frame),
+    )
 
 
 _BID_REQ_CACHE = {}

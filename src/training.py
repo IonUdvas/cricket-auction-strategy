@@ -211,6 +211,26 @@ def default_archetype_df():
     """
     return pd.read_csv(ds.archetypes_path())
 
+def default_bid_increments():
+    """
+    The bid-increment table (input_creation_2/bid_increments.py), or None.
+
+    BID_INCREMENTS overrides the search. None -- file not attached -- keeps
+    the old outbid bound, with one printed line, rather than failing.
+    """
+    from input_creation_2.bid_increments import load_increment_table
+
+    path = os.environ.get("BID_INCREMENTS") or ds.bid_increments_path()
+    if not path or not os.path.exists(path):
+        print("  bid increments: bid_increments.csv not found -- outbid "
+              "upper bounds stay at the bid that won (attach it to the "
+              "inputs dataset under auction/)")
+        return None
+    table = load_increment_table(path)
+    print(f"  bid increments: {table['season'].nunique()} season(s) from {path}")
+    return table
+
+
 AUCTION_DATES = {
     2018: "2018-01-27",
     2019: "2018-12-18",
@@ -223,6 +243,16 @@ AUCTION_DATES = {
     2026: "2025-12-16",
 }
 
+# Editions held as mega auctions (squads rebuilt, retentions capped).
+MEGA_AUCTION_SEASONS = frozenset({2018, 2022, 2025})
+
+# price_normalisation: "purse" rescales every price to this season's purse.
+PRICE_REFERENCE_SEASON = 2026
+
+# Money-valued feature columns that price_normalisation rescales with the
+# labels. Everything else is a count, a rate or a flag.
+MONEY_FEATURE_COLUMNS = ("ctx_basePrice", "last_salary", "remaining_purse")
+
 AUCTION_MAX_PURSES = {
     2018: 8000,
     2019: 8200,
@@ -234,6 +264,140 @@ AUCTION_MAX_PURSES = {
     2025: 12000,
     2026: 12500,
 }
+
+def add_edition_context(training_df, season):
+    """
+    Price-level context for one edition, in the auction-state block
+    (review finding M8, option A): the purse in lakh and a mega-auction
+    flag. Both are announced before the auction, so neither is hindsight.
+    Option B is data.price_normalisation; the two are ablated against
+    each other.
+    """
+    attrs = dict(training_df.attrs)
+    out = training_df.copy()
+    out["edition_purse_lakh"] = float(AUCTION_MAX_PURSES[season])
+    out["edition_is_mega"] = float(season in MEGA_AUCTION_SEASONS)
+    out.attrs = attrs
+    cols = list(attrs.get("auction_state_columns", []))
+    out.attrs["auction_state_columns"] = cols + [
+        c for c in ("edition_purse_lakh", "edition_is_mega") if c not in cols
+    ]
+    return out
+
+
+def price_scale(frame, reference_season=PRICE_REFERENCE_SEASON):
+    """
+    Per-row factor that puts a price into reference-season money:
+    purse(reference) / purse(row's season). 1.0 for the reference season.
+    """
+    seasons = frame["auction_year"].astype(int)
+    unknown = sorted(set(seasons) - set(AUCTION_MAX_PURSES))
+    if unknown:
+        raise KeyError(f"no purse for season(s) {unknown}")
+    return (float(AUCTION_MAX_PURSES[reference_season])
+            / seasons.map(AUCTION_MAX_PURSES).astype(float)).to_numpy()
+
+
+def normalise_prices(frame, scale):
+    """
+    Multiply the labels and the money-valued features by `scale`
+    (review finding M8, option B). Raw basePrice / auctionPrice are left
+    alone: they are reporting columns, not model inputs.
+    """
+    attrs = dict(frame.attrs)
+    out = frame.copy()
+    for c in ("lower", "upper") + MONEY_FEATURE_COLUMNS:
+        if c in out.columns:
+            out[c] = pd.to_numeric(out[c], errors="coerce") * scale
+    out.attrs = attrs
+    return out
+
+
+def denormalise_predictions(preds, scale):
+    """
+    Undo normalise_prices on a prediction frame from evaluate_predictions,
+    so every price in it is in the row's own season's money again, and
+    recompute the columns derived from them.
+    """
+    out = preds.copy()
+    log_s = np.log(scale)
+    for c in ("predicted_mu", "predicted_mu_effective"):
+        out[c] = out[c] - log_s
+    for c in ("predicted_median_value", "predicted_mean_value",
+              "predicted_band_low", "predicted_band_high",
+              "lower_bid", "upper_bid") + MONEY_FEATURE_COLUMNS:
+        if c in out.columns:
+            out[c] = out[c] / scale
+
+    ref = (out["lower_bid"] + out["upper_bid"]) / 2.0
+    if "auctionPrice" in out.columns:
+        ref = np.where(out["winner"] & out["auctionPrice"].notna(),
+                       out["auctionPrice"], ref)
+        out["error_vs_auction_price"] = (
+            out["predicted_median_value"] - out["auctionPrice"])
+    out["actual_reference_value"] = ref
+    out["within_3sigma_band"] = ((ref >= out["predicted_band_low"])
+                                 & (ref <= out["predicted_band_high"]))
+    out["within_interval"] = within_interval(out)
+    out.attrs = dict(preds.attrs)
+    out.attrs["price_normalisation"] = "purse"
+    return out
+
+
+def within_interval(preds):
+    """Predicted median inside the row's observed [lower, upper]."""
+    med = preds["predicted_median_value"]
+    return (med >= preds["lower_bid"]) & (med <= preds["upper_bid"])
+
+
+def unseen_teams(train_df, val_df):
+    """Teams with held-out rows but no usable training row (review M3)."""
+    seen = set(train_df.loc[train_df["observation_type"] != "unknown", "team"])
+    return sorted(set(val_df["team"]) - seen)
+
+
+def fill_unseen_team_embeddings(model, encoder_manager, teams):
+    """
+    Replace the embedding of each team in `teams` with the mean of the
+    trained ones. An unseen team's row is still at its random init, so
+    its predictions are noise; the mean says "an average franchise",
+    which is the most the data supports (review finding M3).
+    """
+    if not teams:
+        return []
+    import torch as _torch
+
+    enc = encoder_manager.get_encoder("team")
+    classes = list(enc.classes_)
+    idx_unseen = [classes.index(t) for t in teams if t in classes]
+    idx_seen = [i for i in range(len(classes)) if i not in idx_unseen]
+    if not idx_unseen or not idx_seen:
+        return []
+    weight = model.team_embedding.weight
+    with _torch.no_grad():
+        weight[idx_unseen] = weight[idx_seen].mean(dim=0, keepdim=True)
+    return [classes[i] for i in idx_unseen]
+
+
+def steps_per_epoch(n_rows, batch_size, drop_last=False):
+    if n_rows <= 0:
+        return 0
+    if drop_last and n_rows >= batch_size:
+        return n_rows // batch_size
+    return -(-n_rows // batch_size)
+
+
+def epochs_for_steps(steps, n_rows, batch_size, drop_last=False):
+    """
+    The epoch count that gives about `steps` optimizer steps (review M4).
+    A fixed EPOCH count trains a fold with fewer seasons for fewer steps;
+    a fixed STEP count trains every fold the same amount.
+    """
+    spe = steps_per_epoch(n_rows, batch_size, drop_last)
+    if spe == 0:
+        raise ValueError("no training rows")
+    return max(1, int(round(float(steps) / spe)))
+
 
 def build_training_df(
         player_template=None,
@@ -354,6 +518,13 @@ def build_training_df(
     data_cfg = config.get("data", {}) or {}
     if verify is None:
         verify = data_cfg.get("verify", True)
+
+    bid_increments = (default_bid_increments()
+                      if data_cfg.get("bid_increments", True) else None)
+    ineligible_rule = data_cfg.get("ineligible_never_bidders", "raise_bound")
+    min_squad_size = data_cfg.get("min_squad_size", None)
+    winner_upper = data_cfg.get("winner_upper", "max_bid")
+    winner_upper_cap = data_cfg.get("winner_upper_cap", None)
     if verify_strict is None:
         verify_strict = data_cfg.get("verify_strict", False)
 
@@ -373,7 +544,14 @@ def build_training_df(
             # two differ for every edition auctioned in December --
             # see the note in build_training_samples.
             auction_season=year,
+            bid_increments=bid_increments,
+            ineligible_never_bidders=ineligible_rule,
+            min_squad_size=min_squad_size,
+            winner_upper=winner_upper,
+            winner_upper_cap=winner_upper_cap,
         )
+        if data_cfg.get("edition_context", False):
+            training_df = add_edition_context(training_df, year)
         training_dfs[year] = training_df
         print(f"Finished {year}: {len(training_df)} training rows")
 
@@ -547,7 +725,8 @@ def run_training_pipeline(
         if not torch.isfinite(p).all():
             print(name, "contains NaNs/Infs")
 
-    criterion = IntervalCensoredLoss()
+    criterion = IntervalCensoredLoss(
+        open_right=config.get("training", {}).get("open_right_censoring", False))
 
     optimizer = build_optimizer(model)
 
@@ -903,7 +1082,30 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     if scale_features is None:
         scale_features = data_cfg.get("scale_features", True)
 
-    scalers = fit_scalers(train_df) if scale_features else None
+    ################################################################
+    # Price normalisation (review finding M8, option B): labels and
+    # money features in reference-season money. Predictions are
+    # mapped back below, so every reported number stays in rupees of
+    # its own season.
+    ################################################################
+
+    normalisation = data_cfg.get("price_normalisation", "none") or "none"
+    if normalisation not in ("none", "purse"):
+        raise ValueError(f"data.price_normalisation must be 'none' or "
+                         f"'purse', got {normalisation!r}")
+    if normalisation == "purse":
+        train_df = normalise_prices(train_df, price_scale(train_df))
+        val_df = normalise_prices(val_df, price_scale(val_df))
+
+    ################################################################
+    # Scalers are fit on the rows the dataset keeps. `unknown` rows are
+    # dropped by IPLAuctionDataset, so fitting on them shifted every
+    # mean and scale toward rows the model never sees (review L4).
+    ################################################################
+
+    fit_frame = train_df[train_df["observation_type"] != "unknown"]
+    fit_frame.attrs = dict(train_df.attrs)
+    scalers = fit_scalers(fit_frame) if scale_features else None
 
     if scalers is None:
         print(
@@ -939,16 +1141,47 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         config.get("training", {}).get("valid_loss_weighting", "balanced")
     )
 
-    train_dataset = IPLAuctionDataset(train_df, encoder_manager, scalers=scalers)
+    train_cfg = config.get("training", {})
+    train_dataset = IPLAuctionDataset(
+        train_df, encoder_manager, scalers=scalers,
+        max_weight_ratio=train_cfg.get("max_weight_ratio"),
+    )
     val_dataset = IPLAuctionDataset(
         val_df, encoder_manager, scalers=scalers, weighting=valid_weighting,
     )
 
+    ################################################################
+    # drop_last: the final partial batch of an epoch is a mean over a
+    # handful of rows but takes a full optimizer step, so those rows
+    # count several times over (review finding L4). Shuffling means a
+    # different few rows sit out each epoch.
+    ################################################################
+
+    batch_size = train_cfg["batch_size"]
+    drop_last = bool(train_cfg.get("drop_last", True)) and (
+        len(train_dataset) >= batch_size)
+
     train_loader = DataLoader(
         train_dataset,
-        batch_size=config["training"]["batch_size"],
+        batch_size=batch_size,
         shuffle=True,
+        drop_last=drop_last,
     )
+
+    ################################################################
+    # A budget in optimizer STEPS (review finding M4): converted to
+    # epochs for THIS fold's training size, with no early stopping.
+    ################################################################
+
+    train_kwargs = _train_kwargs()
+    budget_steps = train_cfg.get("budget_steps")
+    if budget_steps:
+        epochs = epochs_for_steps(budget_steps, len(train_dataset),
+                                  batch_size, drop_last)
+        train_kwargs.update(epochs=epochs, patience=None, restore_best=False)
+        print(f"budget: {int(budget_steps)} steps -> {epochs} epochs of "
+              f"{steps_per_epoch(len(train_dataset), batch_size, drop_last)} "
+              f"steps")
 
     val_loader = DataLoader(
         val_dataset,
@@ -978,7 +1211,8 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         f"{n_params / max(n_informative, 1):.1f} params per informative row"
     )
 
-    criterion = IntervalCensoredLoss()
+    criterion = IntervalCensoredLoss(
+        open_right=config.get("training", {}).get("open_right_censoring", False))
 
     optimizer = build_optimizer(model)
 
@@ -993,14 +1227,27 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         optimizer=optimizer,
         device=device,
         valid_loader=val_loader,
-        **_train_kwargs(),
+        **train_kwargs,
     )
+
+    unseen = unseen_teams(train_dataset.training_df, val_dataset.training_df)
+    filled = []
+    if unseen and train_cfg.get("unseen_team_embedding", "mean") == "mean":
+        filled = fill_unseen_team_embeddings(model, encoder_manager, unseen)
+    if unseen:
+        print(f"teams with no training rows: {unseen}"
+              + (" -> embeddings set to the mean of the trained teams"
+                 if filled else " (left at their random init)"))
 
     val_predictions = evaluate_predictions(
         model=model,
         dataset=val_dataset,
         device=device,
     )
+    if normalisation == "purse":
+        # Aligned with the dataset's own rows (unknown rows dropped).
+        val_predictions = denormalise_predictions(
+            val_predictions, price_scale(val_dataset.training_df))
 
     return {
         "model": model,
@@ -1013,6 +1260,9 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         "train_df": train_df,
         "val_df": val_df,
         "val_predictions": val_predictions,
+        "unseen_teams": unseen,
+        "epochs_trained": len(history.get("train", [])),
+        "price_normalisation": normalisation,
     }
 
 def run_training_pipeline_with_holdout(

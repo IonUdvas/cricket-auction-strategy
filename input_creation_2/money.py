@@ -35,6 +35,12 @@ Rules, in one place:
                                           `require_unit` is False
   * anything else                      -> None, and recorded
 
+Every amount is rounded to MONEY_DECIMALS (2) places of a lakh.
+"9.20 Cr" is 9.2 * 100 = 919.9999999999999 in floating point; left
+unrounded, purses drift by fractions over an auction and exact
+comparisons between two parsed amounts (`upper <= lower`, a matched
+top bid) can come out the wrong way on a tie.
+
 `require_unit=True` is the safer default for new call sites. The two
 existing call sites pass False, because both currently accept bare
 numbers and changing that is a behaviour change rather than a fix.
@@ -47,6 +53,9 @@ import re
 import pandas as pd
 
 LAKH_PER_CRORE = 100.0
+
+# Two decimals of a lakh is Rs 1,000 -- finer than any auction amount.
+MONEY_DECIMALS = 2
 
 # Anchored at BOTH ends. The un-anchored version is what let
 # "13.00 Crore" match as "13.00 Cr" plus trailing junk.
@@ -78,7 +87,7 @@ def parse_money(value, require_unit=False, unparseable=None):
         return None
 
     if isinstance(value, (int, float)):
-        return float(value)
+        return round(float(value), MONEY_DECIMALS)
 
     text = str(value).strip().replace(",", "")
 
@@ -95,10 +104,10 @@ def parse_money(value, require_unit=False, unparseable=None):
     unit = (match.group(2) or "").upper()
 
     if unit in _CRORE_UNITS:
-        return amount * LAKH_PER_CRORE
+        return round(amount * LAKH_PER_CRORE, MONEY_DECIMALS)
 
     if unit in _LAKH_UNITS:
-        return amount
+        return round(amount, MONEY_DECIMALS)
 
     # No unit at all.
     if require_unit:
@@ -106,4 +115,4 @@ def parse_money(value, require_unit=False, unparseable=None):
             unparseable.append(value)
         return None
 
-    return amount
+    return round(amount, MONEY_DECIMALS)

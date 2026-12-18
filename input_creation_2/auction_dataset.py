@@ -5,6 +5,17 @@ import torch
 from torch.utils.data import Dataset
 
 
+def cap_weight_ratio(weights, max_ratio):
+    """Clip weights to max_ratio x their minimum, then rescale to mean 1."""
+    if max_ratio is None:
+        return weights
+    if max_ratio < 1:
+        raise ValueError(f"max_weight_ratio must be >= 1, got {max_ratio}")
+    w = np.asarray(weights, dtype=np.float64)
+    w = np.minimum(w, w.min() * float(max_ratio))
+    return w / w.mean()
+
+
 class IPLAuctionDataset(Dataset):
 
     def __init__(
@@ -13,6 +24,7 @@ class IPLAuctionDataset(Dataset):
         encoder_manager,
         scalers=None,
         weighting="balanced",
+        max_weight_ratio=None,
     ):
         """
         scalers : dict of BlockScaler, keyed by attrs group name, as
@@ -20,6 +32,13 @@ class IPLAuctionDataset(Dataset):
                   Fit on the TRAIN frame and passed to both datasets.
                   None keeps the old raw-feature behaviour, which is
                   only ever right for a smoke test -- see scaling.py.
+
+        max_weight_ratio : float or None. Caps the balanced weights so
+            the largest is at most this multiple of the smallest, then
+            rescales them to mean 1. The uncapped scheme reaches ~27x
+            between the rarest and the commonest stratum, which lets a
+            few dozen rows steer each epoch (review finding L8). None
+            (default) keeps the uncapped weights; 10 is the ablation.
 
         weighting : "balanced" or "uniform".
 
@@ -199,6 +218,13 @@ class IPLAuctionDataset(Dataset):
             dtype=torch.long,
         )
 
+        # Right-censored rows, for the loss's optional open_right mode
+        # (off by default; see valuation_model/losses.py).
+        self.open_upper = torch.tensor(
+            (self.training_df["observation_type"] == "right").to_numpy(),
+            dtype=torch.bool,
+        )
+
         ########################################################
         # Class-balanced sample weights
         #
@@ -285,8 +311,12 @@ class IPLAuctionDataset(Dataset):
                 for key, count in strata_counts.items()
             }
 
+            weights = strata.map(strata_weight).to_numpy(dtype=np.float64)
+            if max_weight_ratio is not None and len(weights):
+                weights = cap_weight_ratio(weights, max_weight_ratio)
+
             self.sample_weight = torch.tensor(
-                strata.map(strata_weight).to_numpy(dtype=np.float32),
+                weights.astype(np.float32),
                 dtype=torch.float32,
             )
 
@@ -398,6 +428,9 @@ class IPLAuctionDataset(Dataset):
 
             "observation_type":
                 self.observation_type[idx],
+
+            "open_upper":
+                self.open_upper[idx],
 
             "weight":
                 self.sample_weight[idx],

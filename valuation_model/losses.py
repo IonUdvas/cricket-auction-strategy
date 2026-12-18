@@ -127,6 +127,19 @@ class IntervalCensoredLoss(nn.Module):
     """
     Unified interval likelihood loss.
 
+    open_right (default False): a right-censored row ("right": winner,
+    RTM-displaced or matched-at-top team) is scored as P(V >= lower),
+    with no upper end. In an English auction the price is set by the
+    runner-up, so it says the winner valued the player AT LEAST the
+    price and nothing about how much more: a team that valued him at
+    8 Cr and got him for 2 Cr is not evidence that his value is in
+    [2, 4) Cr. The runner-up's own interval [last bid, price +
+    increment) is what pins the price to the second-best valuation.
+    Off by default: with no upper end the model can push mu without
+    limit, which is what made training run away before. The default
+    keeps every row finite; the replay engine bounds a winner by the
+    most it could have bid instead (winner_upper="max_bid").
+
     Every observation is treated as a finite interval:
 
         left:      (0.01, basePrice)
@@ -150,9 +163,10 @@ class IntervalCensoredLoss(nn.Module):
     wrong the prediction is, all the way into the deep tail.
     """
 
-    def __init__(self, eps=1e-10):
+    def __init__(self, eps=1e-10, open_right=False):
         super().__init__()
         self.eps = eps
+        self.open_right = open_right
 
     def forward(
         self,
@@ -162,6 +176,7 @@ class IntervalCensoredLoss(nn.Module):
         upper_bid,
         observation_type=None,  # kept for backward compatibility
         weight=None,
+        open_upper=None,
     ):
 
         ########################################################
@@ -230,6 +245,14 @@ class IntervalCensoredLoss(nn.Module):
             log_prob_left,
             torch.where(mask_right, log_prob_right, log_prob_straddle),
         )
+
+        ########################################################
+        # Open right censoring: log P(V >= lower) = log Phi(-z_lower).
+        ########################################################
+
+        if self.open_right and open_upper is not None:
+            open_upper = open_upper.reshape(log_prob.shape).bool()
+            log_prob = torch.where(open_upper, log_ndtr(-z_lower), log_prob)
 
         ########################################################
         # Negative log-likelihood
