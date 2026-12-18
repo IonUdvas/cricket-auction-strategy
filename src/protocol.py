@@ -191,9 +191,18 @@ def select_epoch(epochs, max_spread=DEFAULT_MAX_SPREAD, label=""):
 def run_fold(run, report_year, seeds=(0,), years=DEFAULT_YEARS,
              overrides=None, base_kwargs=None,
              fixed_epochs=None, max_spread=DEFAULT_MAX_SPREAD,
-             report_seed=None):
+             report_seed=None, fixed_steps=None):
     """
     The protocol for one report year.
+
+    fixed_steps : int or None
+        RECOMMENDED over fixed_epochs. Train for this many OPTIMIZER
+        STEPS, converted to epochs inside train_from_prepared for this
+        fold's training size (training.budget_steps). A fixed epoch
+        count trains an early fold, with fewer seasons, for fewer steps
+        than a late one, so one number means different amounts of
+        training per edition (review finding M4). Choose it with
+        `select_budget_nested`.
 
     fixed_epochs : int or None
         RECOMMENDED. Train stage 2 for exactly this many epochs and
@@ -210,6 +219,21 @@ def run_fold(run, report_year, seeds=(0,), years=DEFAULT_YEARS,
         stage_one_epochs         every seed's argmin, or None when
                                  fixed_epochs was given
     """
+    if fixed_steps is not None:
+        train_years = [y for y in years if y < report_year]
+        cfg = _cfg_with(overrides, budget_steps=int(fixed_steps),
+                        early_stopping_patience=None,
+                        restore_best_weights=False)
+        cfg.setdefault("seed",
+                       report_seed if report_seed is not None else list(seeds)[0])
+        print(f"  report {report_year}: fixed budget of {int(fixed_steps)} "
+              f"optimizer steps")
+        result = run(train_years=train_years, val_years=[report_year],
+                     overrides=cfg, **(base_kwargs or {}))
+        result["budget_steps"] = int(fixed_steps)
+        result["stage_one_epochs"] = None
+        return result
+
     if fixed_epochs is not None:
         epoch, stage_one = int(fixed_epochs), None
         print(f"  report {report_year}: fixed budget of {epoch} epochs "
@@ -289,6 +313,162 @@ def sweep_epoch_budget(run, report_years, budgets, seeds=(0,),
 
 
 ########################################################################
+# Choosing the budget without touching the report edition.
+#
+# The budget is a hyperparameter, and the earlier results chose it on
+# the editions they then reported (review finding H3). The fix is not a
+# fixed set of separate "tuning editions" -- the user's concern is
+# right that the best budget moves between editions -- but a NESTED
+# choice per report year:
+#
+#   for report year Y, the budget is chosen on edition Y-1 (and Y-2
+#   when `tune_editions=2`), each trained only on the seasons before
+#   it, across several seeds; then the Y model is trained with that
+#   budget on everything before Y.
+#
+# Y itself is never seen. The tuning edition is the one closest in time
+# to Y, so the choice transfers as well as any can. The budget is in
+# optimizer steps, so it means the same amount of training on the
+# larger Y training set (M4). And the pick uses a one-standard-error
+# rule over seeds, because the curve is flat near its optimum and the
+# argmin inside a flat region is seed noise -- the 20-149 epoch spread
+# in this module's docstring.
+########################################################################
+
+# The metrics a budget is chosen on: held-out fit, price bias (M5),
+# price spread, price ranking, buyer ranking.
+BUDGET_METRICS = (
+    ("final_valid_loss", False),
+    ("clearing_abs_log_bias", False),
+    ("clearing_mad_log_ratio", False),
+    ("clearing_spearman", True),
+    ("buyer_top3", True),
+)
+
+
+def rank_score(table, metrics=BUDGET_METRICS, by="budget"):
+    """
+    Mean rank of each budget across the metrics (1 = best on all), per
+    (edition, seed) cell, so a budget is compared with the others on the
+    same fit. Returns the table with a `rank_score` column.
+    """
+    import pandas as pd
+
+    t = table.copy()
+    present = [(m, hb) for m, hb in metrics if m in t.columns
+               and t[m].notna().any()]
+    if not present:
+        raise ValueError(f"none of {[m for m, _ in metrics]} in the table")
+    cells = [c for c in ("year", "seed") if c in t.columns]
+    ranks = []
+    for metric, higher_better in present:
+        r = (t.groupby(cells)[metric].rank(ascending=not higher_better)
+             if cells else t[metric].rank(ascending=not higher_better))
+        ranks.append(r)
+    t["rank_score"] = pd.concat(ranks, axis=1).mean(axis=1)
+    return t
+
+
+def select_budget(table, by="budget", score="rank_score"):
+    """
+    One-standard-error rule: the SMALLEST budget whose mean score is
+    within one standard error of the best budget's mean. Lower score is
+    better. Returns (budget, summary DataFrame).
+    """
+    g = table.groupby(by)[score]
+    summary = g.agg(["mean", "std", "count"])
+    summary["se"] = summary["std"].fillna(0.0) / np.sqrt(summary["count"])
+    best = summary["mean"].idxmin()
+    threshold = summary.loc[best, "mean"] + summary.loc[best, "se"]
+    eligible = summary[summary["mean"] <= threshold + 1e-12]
+    chosen = eligible.index.min()
+    summary["chosen"] = summary.index == chosen
+    return chosen, summary
+
+
+def select_budget_nested(run, report_year, budgets_steps, seeds=(0, 1, 2),
+                         years=DEFAULT_YEARS, overrides=None,
+                         base_kwargs=None, tune_editions=1,
+                         summarize=None, metrics=BUDGET_METRICS):
+    """
+    Choose the step budget for `report_year` on the editions just before
+    it, never on `report_year` itself. See the block comment above.
+
+    Returns (chosen_steps, raw table, per-budget summary).
+    """
+    import pandas as pd
+
+    if summarize is None:
+        from src.experiments import summarize_predictions as summarize
+
+    tune_years = [report_year - k for k in range(1, tune_editions + 1)]
+    rows = []
+    for tune_year in tune_years:
+        for steps in budgets_steps:
+            for seed in seeds:
+                r = run_fold(run, tune_year, seeds=(seed,), years=years,
+                             overrides=overrides, base_kwargs=base_kwargs,
+                             fixed_steps=steps, report_seed=seed,
+                             max_spread=None)
+                row = summarize(r["val_predictions"], r["history"])
+                row.update(year=tune_year, seed=seed, budget=steps,
+                           epochs=r.get("epochs_trained"))
+                rows.append(row)
+    table = rank_score(pd.DataFrame(rows), metrics)
+    chosen, summary = select_budget(table)
+    print(f"  report {report_year}: budget {chosen} steps, chosen on "
+          f"{tune_years} x {len(seeds)} seed(s)")
+    return int(chosen), table, summary
+
+
+def seed_ensemble(results):
+    """
+    One prediction frame from several seeds of the same fold: the mean
+    log-valuation (mu_effective) and the root-mean sigma, per row.
+
+    Averaging over seeds smooths exactly the run-to-run swings that make
+    a single seed look over- or under-trained, and costs nothing beyond
+    the seeds already run. Rows must align (same fold, same build).
+    """
+    frames = [r["val_predictions"] for r in results]
+    base = frames[0]
+    for f in frames[1:]:
+        if len(f) != len(base) or not (f["team"].to_numpy()
+                                       == base["team"].to_numpy()).all():
+            raise ValueError("seed_ensemble: prediction frames do not align")
+
+    mu = np.mean([f["predicted_mu_effective"].to_numpy() for f in frames],
+                 axis=0)
+    sigma = np.sqrt(np.mean([f["predicted_sigma"].to_numpy() ** 2
+                             for f in frames], axis=0))
+    out = base.copy()
+    out["predicted_mu_effective"] = mu
+    out["predicted_mu"] = np.mean(
+        [f["predicted_mu"].to_numpy() for f in frames], axis=0)
+    out["predicted_log_phi"] = mu - out["predicted_mu"]
+    out["predicted_phi"] = np.exp(out["predicted_log_phi"])
+    out["predicted_sigma"] = sigma
+    out["predicted_median_value"] = np.exp(mu)
+    out["predicted_mean_value"] = np.exp(np.clip(mu + 0.5 * sigma ** 2,
+                                                 None, 700.0))
+    out["predicted_band_low"] = np.exp(np.clip(mu - 3 * sigma, -700, 700))
+    out["predicted_band_high"] = np.exp(np.clip(mu + 3 * sigma, -700, 700))
+    out["within_interval"] = (
+        (out["predicted_median_value"] >= out["lower_bid"])
+        & (out["predicted_median_value"] <= out["upper_bid"]))
+    if "actual_reference_value" in out.columns:
+        ref = out["actual_reference_value"]
+        out["within_3sigma_band"] = ((ref >= out["predicted_band_low"])
+                                     & (ref <= out["predicted_band_high"]))
+    if "auctionPrice" in out.columns:
+        out["error_vs_auction_price"] = (out["predicted_median_value"]
+                                         - out["auctionPrice"])
+    out.attrs = dict(base.attrs)
+    out.attrs["ensemble_seeds"] = len(frames)
+    return out
+
+
+########################################################################
 # Caching: build each (train_years, val_years) frame once, not once per
 # call.
 #
@@ -354,9 +534,16 @@ def make_cached_run(verbose=True):
 
     runners = {}
 
+    from src.sweep import kwargs_fingerprint
+
     def _run(train_years=None, val_years=None, overrides=None, **base_kwargs):
+        # The base_kwargs are part of the build: the role table, the
+        # archetype table, the paths. Keyed on the years alone, a second
+        # call with a different role table reused the first call's
+        # runner and therefore its build (review finding M6).
         key = (tuple(sorted(train_years or ())),
-               tuple(sorted(val_years or ())))
+               tuple(sorted(val_years or ())),
+               kwargs_fingerprint(base_kwargs))
 
         if key not in runners:
             if verbose:

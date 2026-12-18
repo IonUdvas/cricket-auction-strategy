@@ -71,6 +71,83 @@ def _deep_update(base, overrides):
     return out
 
 
+def _price_errors(prefix, est, actual):
+    est = np.asarray(est, dtype=float)
+    actual = np.asarray(actual, dtype=float)
+    ok = np.isfinite(est) & np.isfinite(actual) & (est > 0) & (actual > 0)
+    est, actual = est[ok], actual[ok]
+    out = {f"{prefix}_n": int(len(est))}
+    if len(est) < 3:
+        return out
+    log_ratio = np.log(est / actual)
+    med = float(np.median(log_ratio))
+    out.update({
+        f"{prefix}_medAE": float(np.median(np.abs(est - actual))),
+        f"{prefix}_median_log_ratio": med,
+        f"{prefix}_abs_log_bias": abs(med),
+        f"{prefix}_mad_log_ratio": float(np.median(np.abs(log_ratio - med))),
+        f"{prefix}_spearman": float(
+            pd.Series(est).corr(pd.Series(actual), method="spearman")),
+    })
+    return out
+
+
+def clearing_price_metrics(preds):
+    """
+    Price and buyer metrics that read every team's valuation of a lot
+    rather than the buyer's row (review finding H4).
+
+    The winner_* metrics score the buyer's own valuation. The buyer is,
+    after the fact, the team that valued him most, so that row is the
+    highest of ten noisy estimates and reads high -- and picking it
+    needs the outcome. Here, per sold lot (auction_year, playerId):
+
+      clearing_*  the SECOND-highest valuation across teams: what an
+                  English auction pays, and needs no outcome.
+      buyer_*     where the actual buyer ranks among the teams by
+                  valuation: top-1, top-3 and mean reciprocal rank.
+
+    The winner_* metrics are unchanged and still reported beside these.
+    Empty dict when the frame has no playerId (frames built before it
+    was added to evaluate_predictions).
+    """
+    need = {"playerId", "team", "winner", "auctionPrice",
+            "predicted_median_value"}
+    if not need <= set(preds.columns):
+        return {}
+    keys = ["auction_year", "playerId"] if "auction_year" in preds else ["playerId"]
+
+    sold = preds[preds["winner"] & preds["auctionPrice"].notna()]
+    sold = sold.drop_duplicates(keys)
+    if sold.empty:
+        return {}
+
+    clearing, actual, ranks = [], [], []
+    groups = preds.groupby(keys)
+    for _, lot in sold.iterrows():
+        key = tuple(lot[k] for k in keys)
+        rows = groups.get_group(key if len(keys) > 1 else key[0])
+        values = rows.set_index("team")["predicted_median_value"].dropna()
+        if len(values) < 2:
+            continue
+        ordered = values.sort_values(ascending=False)
+        clearing.append(float(ordered.iloc[1]))
+        actual.append(float(lot["auctionPrice"]))
+        if lot["team"] in ordered.index:
+            ranks.append(list(ordered.index).index(lot["team"]) + 1)
+
+    out = _price_errors("clearing", clearing, actual)
+    if ranks:
+        r = np.asarray(ranks, dtype=float)
+        out.update({
+            "buyer_n": int(len(r)),
+            "buyer_top1": float(np.mean(r == 1)),
+            "buyer_top3": float(np.mean(r <= 3)),
+            "buyer_mrr": float(np.mean(1.0 / r)),
+        })
+    return out
+
+
 def summarize_predictions(preds, history=None):
     """
     The metrics worth reporting, on the rows that carry information.
@@ -182,6 +259,9 @@ def summarize_predictions(preds, history=None):
             "override has since been restored, sigma_saturation is being "
             "computed against the wrong denominator."
         )
+    # Price read from EVERY team's valuation, not the buyer's row.
+    out.update(clearing_price_metrics(preds))
+
     out["sigma_ceiling"] = float(sigma_ceiling)
     out["sigma_saturation"] = float(
         preds["predicted_sigma"].mean() / sigma_ceiling

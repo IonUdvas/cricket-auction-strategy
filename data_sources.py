@@ -15,6 +15,7 @@ Two datasets are required, one is optional, and one directory is written:
                     shotquality/  t20_bbb, t20_bbb-updated, t20_combined
                     identity/     cricinfo_resolution.csv
                     auction/      player_archetypes.csv
+                                  bid_increments.csv (optional)
 
     auction     udvasbasak2/ipl-auction-trail-data            REQUIRED
                 results/{completed_players,auction_trail,earnings}/*_<year>.csv
@@ -395,6 +396,18 @@ def archetypes_path(required=True):
                      dataset="inputs")
 
 
+def bid_increments_path(required=False):
+    """
+    The bid-increment table (input_creation_2/bid_increments.py).
+
+    Optional: without it the replay engine keeps an outbid team's upper
+    bound at the bid that beat it, as before, and says so once per build.
+    Lives next to player_archetypes.csv in the inputs dataset.
+    """
+    return find_file("bid_increments.csv", required=required,
+                     dataset="inputs")
+
+
 def people_register(required=False):
     """
     Cricsheet's people.csv register.
@@ -714,6 +727,7 @@ def describe():
         ("ball_attributes", ball_attributes_path),
         ("cricinfo_resolution", resolution_path),
         ("player_archetypes", lambda: archetypes_path(required=False)),
+        ("bid_increments", bid_increments_path),
         ("cricsheet people.csv", people_register),
         ("players template", lambda: player_template(required=False)),
         ("bids template", lambda: bid_template(required=False)),

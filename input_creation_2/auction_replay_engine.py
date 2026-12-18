@@ -20,6 +20,26 @@ from input_creation_2.auction_order import resolve_auction_order
 from input_creation_2.money import parse_money
 
 
+def _flag_is_missing(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in ("", "nan", "none", "--")
+    try:
+        return bool(pd.isna(value))
+    except (TypeError, ValueError):
+        return False
+
+
+def _flag_is_true(value):
+    """A yes/no flag from the roster CSV. Blank and unknown are False."""
+    if _flag_is_missing(value):
+        return False
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "y")
+    return bool(value)
+
+
 ####################################################################
 # The artificial upper bound on a winning observation.
 #
@@ -102,7 +122,32 @@ class AuctionReplayEngine:
         squad_size=25,
         overseas_limit=8,
         archetype_df=None,
+        bid_increment=None,
+        ineligible_never_bidders="raise_bound",
     ):
+        """
+        bid_increment : callable(amount_lakh) -> increment_lakh, or None.
+            The step the auctioneer requires above `amount`. When given,
+            an outbid team's upper bound is the next bid PLUS one step:
+            it was outbid at N and declined to bid N + step, so its value
+            is below N + step, not below N (review finding M10). Build it
+            with input_creation_2.bid_increments.increment_fn(). None
+            keeps the bound at N.
+        ineligible_never_bidders : "raise_bound" or "base_price".
+            A team that never bid on a lot gets (0.01, basePrice): "not
+            interested at the opening price". That is only evidence when
+            the team COULD bid. One with no squad slot, at the overseas
+            cap, or holding less than the base price could not, so under
+            "raise_bound" its upper bound is the sale price on a sold lot
+            (all its silence shows is that it did not pay more) and the
+            row is dropped on an unsold lot, where no higher bound exists
+            (review finding H1). "base_price" is the old behaviour.
+        """
+        if ineligible_never_bidders not in ("raise_bound", "base_price"):
+            raise ValueError(
+                f"ineligible_never_bidders must be 'raise_bound' or "
+                f"'base_price', got {ineligible_never_bidders!r}"
+            )
 
         self.bid_df = bid_df.copy()
         self.player_df = player_df.copy()
@@ -119,6 +164,8 @@ class AuctionReplayEngine:
         self.auction_max_purse = auction_max_purse
         self.squad_size = squad_size
         self.overseas_limit = overseas_limit
+        self.bid_increment = bid_increment
+        self.ineligible_never_bidders = ineligible_never_bidders
 
         ############################################################
         # Internal state
@@ -156,6 +203,8 @@ class AuctionReplayEngine:
             "dropped_bad_interval": [],
             "sale_price_below_base": [],
             "sale_price_missing": [],
+            "ineligible_never_bidder": [],
+            "overseas_flag_blank": [],
         }
 
         ############################################################
@@ -566,7 +615,7 @@ class AuctionReplayEngine:
             "remaining_wicketkeepers":
                 (remaining["role"] == "WICKETKEEPER").sum(),
             "remaining_overseas":
-                remaining["isPlayerOverseas"].sum(),
+                int(remaining["isPlayerOverseas"].map(_flag_is_true).sum()),
             **self._archetype_auction_state(remaining),
         }
 
@@ -738,37 +787,37 @@ class AuctionReplayEngine:
     
         ############################################################
         # next_bid = the first later bid STRICTLY GREATER than this
-        # team's own last bid, i.e. the amount it declined to match.
+        # team's LAST bid, i.e. the amount it declined to match.
         #
-        # This used to take literally the next row, which breaks on the
-        # tie-in the source records whenever a new team joins at the
-        # current standing amount: two consecutive rows carry the same
-        # BidAmount. On Rishabh Pant in 2025 that is
+        # Strictly greater, not literally the next row: the source
+        # records a tie-in whenever a new team joins at the standing
+        # amount (Rishabh Pant 2025: DC 20.75 | LSG 20.75 | LSG 27.00),
+        # and DC was outbid by 27, not by its own 20.75.
         #
-        #     ... DC 20.75 Cr | LSG 20.75 Cr | LSG 27.00 Cr
+        # From the LAST bid only (review finding M2). This used to loop
+        # over every bid the team placed and overwrite next_bid only when
+        # a higher bid followed. When the team's last bid had no higher
+        # bid after it -- the ladder ends below the sale price -- the
+        # value from an EARLIER bid survived:
         #
-        # so DC's upper bound came out as DC's own 20.75 -- a
-        # zero-width interval, which then got discarded as unusable.
-        # DC was not outbid by 20.75; it was outbid by LSG's next
-        # advance to 27 Cr. Six such rows in 2025 alone, and they are
-        # top-of-market bids on the most expensive players in the file.
+        #     MI 20 | CSK 25 | MI 30, sold to CSK at 35
         #
-        # Scanning forward for a strictly larger amount also makes the
-        # calculation independent of how many teams tie in at a level,
-        # which is the only thing that varied here.
+        # left MI with next_bid 25 from its first bid, the interval
+        # [30, 25) was empty, and the row was dropped. Now next_bid is
+        # NaN there, and _summary_sold falls back to the sale price.
         ############################################################
 
         bids = player_bid_df.reset_index(drop=True)
+        amounts = bids["BidAmount"].to_numpy(dtype=float)
+        last_position = {
+            team: i for i, team in enumerate(bids["Team"].to_numpy())
+        }
 
-        for i in range(len(bids)):
-            team = bids.loc[i, "Team"]
-            amount = bids.loc[i, "BidAmount"]
-
-            later = bids.loc[i + 1:, "BidAmount"]
-            above = later[later > amount]
-
+        for team, i in last_position.items():
+            later = amounts[i + 1:]
+            above = later[later > amounts[i]]
             if len(above):
-                history[team]["next_bid"] = above.iloc[0]
+                history[team]["next_bid"] = float(above[0])
     
         return history
     
@@ -824,6 +873,51 @@ class AuctionReplayEngine:
         )
         return None, winning_bid, None
 
+    def _ineligibility(self, team, player):
+        """
+        Why `team` could not have bid on `player` at the opening price,
+        or None if it could. Read from team state just before this lot.
+        """
+        state = (self.team_state or {}).get(team)
+        if state is None:
+            return None
+        if state["remaining_slots"] <= 0:
+            return "no_squad_slot"
+        if (_flag_is_true(player.get("isPlayerOverseas"))
+                and state["overseas_bought"] >= self.overseas_limit):
+            return "overseas_cap"
+        base = player.get("basePrice")
+        if pd.notna(base) and state["remaining_purse"] < float(base):
+            return "purse_below_base"
+        return None
+
+    def _never_bidder(self, player, team, upper_if_ineligible):
+        """
+        The row for a team that never entered the ladder (and did not win).
+
+        (0.01, basePrice) when it could have bid. When it could not, see
+        `ineligible_never_bidders` in __init__.
+        """
+        base_price = player["basePrice"]
+        row = {"lower": 0.01, "upper": base_price, "winner": False,
+               "observation_type": "left"}
+
+        why = self._ineligibility(team, player)
+        if why is None or self.ineligible_never_bidders == "base_price":
+            return row
+
+        self.diagnostics["ineligible_never_bidder"].append(
+            (player["playerId"], player["playerName"], team, why)
+        )
+        if pd.notna(upper_if_ineligible) and (
+                pd.isna(base_price) or upper_if_ineligible > base_price):
+            row["upper"] = float(upper_if_ineligible)
+            return row
+        # Unsold lot: nothing above the base price was ever asked, so
+        # there is no bound to give.
+        return {"lower": np.nan, "upper": np.nan, "winner": False,
+                "observation_type": "unknown"}
+
     def _summary_sold(
         self,
         player,
@@ -866,12 +960,9 @@ class AuctionReplayEngine:
                     })
                     continue
 
-                summary[team].update({
-                    "lower": 0.01,
-                    "upper": base_price,
-                    "winner": False,
-                    "observation_type": "left",
-                })
+                summary[team].update(
+                    self._never_bidder(player, team, winning_bid)
+                )
 
                 continue
 
@@ -981,6 +1072,15 @@ class AuctionReplayEngine:
                 )
                 continue
 
+            ################################################
+            # Outbid at `upper`, so the bid this team declined is
+            # upper + one increment (review finding M10).
+            ################################################
+            if self.bid_increment is not None:
+                step = self.bid_increment(upper)
+                if pd.notna(step) and step > 0:
+                    upper = upper + float(step)
+
             summary[team].update({
                 "previous_bid": info["previous_bid"],
                 "last_bid": lower,
@@ -1015,12 +1115,9 @@ class AuctionReplayEngine:
             ###############################################
 
             if not info["entered"]:
-                summary[team].update({
-                    "lower": 0.01,
-                    "upper": base_price,
-                    "winner": False,
-                    "observation_type": "left",
-                })
+                summary[team].update(
+                    self._never_bidder(player, team, np.nan)
+                )
 
                 continue
 
@@ -1033,6 +1130,13 @@ class AuctionReplayEngine:
     ):
         """
         Construct valuation observations for retained players.
+
+        Not reached by replay(): retained, traded and drafted players are
+        charged to their team's purse in _apply_preauction_events and then
+        removed from the pool before the first lot, so they produce no
+        training rows. That is intended -- a retention price is set by the
+        retention slabs, not by bidding -- and kept here only for callers
+        that build a summary for a single retained player by hand.
         """
 
         summary = self._empty_team_summary()
@@ -1279,7 +1383,15 @@ class AuctionReplayEngine:
         # Overseas
         ############################################################
 
-        if player["isPlayerOverseas"]:
+        # `if player["isPlayerOverseas"]:` counted a blank flag as
+        # overseas: one empty cell makes the column object-typed, and
+        # NaN is truthy (review finding L3). Blank is not overseas.
+        flag = player["isPlayerOverseas"]
+        if _flag_is_missing(flag):
+            self.diagnostics["overseas_flag_blank"].append(
+                (player["playerId"], player["playerName"], team)
+            )
+        if _flag_is_true(flag):
             state["overseas_bought"] += 1
 
         ############################################################

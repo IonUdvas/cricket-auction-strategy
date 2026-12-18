@@ -311,9 +311,18 @@ def build_debut_table(debut_df, id_column="playerId"):
     decidable; a debut date alone can only say whether a player was
     EVER capped, never whether he still is.
 
-    Players with no international debut on record are dropped, so they
-    fall through to the missing-flag downstream rather than being
-    asserted uncapped.
+    Every SCRAPED player is kept, including those with no international
+    debut on record (NaT in both columns). That is a fact about him --
+    the scrape found his profile and it lists no debut -- and it must
+    look exactly like "debuts after this auction" to add_capped_feature.
+
+    This used to drop the no-debut rows, so they fell through to
+    `capped_is_missing = 1`, while a player whose debut came AFTER the
+    auction kept a row and got `capped_is_missing = 0`. Two players
+    uncapped on the auction date were then told apart by the flag, and
+    the difference was exactly "will play international cricket later":
+    a leak of the future through the missing flag (review finding H2).
+    Only a player the scrape never reached is missing now.
     """
     debuts = [c for c in INTERNATIONAL_DEBUT_COLUMNS if c in debut_df.columns]
     if not debuts:
@@ -341,7 +350,7 @@ def build_debut_table(debut_df, id_column="playerId"):
     out.index = d[id_column].to_numpy()
     out["last"] = out["last"].fillna(out["debut"])
     out = out[~out.index.duplicated(keep="first")]
-    return out.dropna(subset=["debut"])
+    return out[pd.notna(out.index)]
 
 
 def add_capped_feature(frame, debut_table, id_column="playerId",
@@ -350,10 +359,12 @@ def add_capped_feature(frame, debut_table, id_column="playerId",
     """
     Capped status as of each row's own auction date, with reversion.
 
-    Emitted as 0/1 plus `<out>_is_missing`, so "no debut on record" is
-    a learnable state rather than a confident UNCAPPED -- most of the
-    pool is genuinely uncapped domestic players, and a failed scrape
-    looks identical to a real debutant unless the flag separates them.
+    Emitted as 0/1 plus `<out>_is_missing`. The flag is 1 only for a
+    player the debut scrape never reached (no row in `debut_table`).
+    A scraped player with no debut, and a scraped player whose debut
+    comes after this auction, are both plain uncapped (capped 0,
+    missing 0): on the auction date nothing distinguishes them, and the
+    flag must not either (review finding H2).
 
     reversion_years=None turns the rule off (capped forever once
     capped). Any number N means "capped only if the last international
@@ -378,8 +389,11 @@ def add_capped_feature(frame, debut_table, id_column="playerId",
     last = frame[id_column].map(debut_table["last"])
     ref = pd.to_datetime(frame[date_column], errors="coerce")
 
-    known = debut.notna()
-    capped = (debut < ref) & known
+    # Known = the scrape reached him, whatever it found. NOT
+    # debut.notna(): that marks "debuts some day, maybe after this
+    # auction" as known and "never debuts" as missing -- the leak.
+    known = frame[id_column].isin(debut_table.index)
+    capped = (debut < ref) & debut.notna()
 
     if reversion_years is not None:
         cutoff = ref - pd.DateOffset(years=int(reversion_years))

@@ -331,6 +331,9 @@ def evaluate_predictions(
 
     metadata_columns = [
         c for c in [
+            # playerId groups one lot's rows across teams, which the
+            # clearing-price metrics in src.experiments need.
+            "playerId",
             "playerName",
             "team",
             "role",

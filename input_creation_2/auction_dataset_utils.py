@@ -590,6 +590,8 @@ def build_training_samples(
     player_context_columns=None,
     archetype_df=None,
     auction_season=None,
+    bid_increments=None,
+    ineligible_never_bidders="raise_bound",
 ):
     """
     Build the complete training dataframe.
@@ -641,11 +643,29 @@ def build_training_samples(
     # rather than silently degrading, which is the intent.
     ####################################################################
 
+    ####################################################################
+    # bid_increments: the table from input_creation_2.bid_increments,
+    # or None. It needs the SEASON to pick that edition's bands, so it
+    # is only usable when auction_season is given.
+    ####################################################################
+    from input_creation_2.bid_increments import increment_fn
+
+    step_fn = None
+    if bid_increments is not None:
+        if auction_season is None:
+            raise ValueError("bid_increments needs auction_season")
+        step_fn = increment_fn(bid_increments, auction_season)
+        if step_fn is None:
+            print(f"  bid increments: no rows for season {auction_season}; "
+                  f"outbid bounds stay at the bid that won")
+
     engine = AuctionReplayEngine(
         bid_df=bid_df,
         player_df=player_df,
         auction_max_purse=auction_max_purse,
         archetype_df=archetype_df,
+        bid_increment=step_fn,
+        ineligible_never_bidders=ineligible_never_bidders,
     )
 
     outputs = engine.replay()
@@ -1498,8 +1518,8 @@ def build_demographic_features(
 
         known = demo_frame["capped_is_missing"] == 0
         summary.append(
-            f"capped: {int(known.sum())}/{len(demo_frame)} rows have a debut "
-            f"on record ({known.mean():.1%}); "
+            f"capped: {int(known.sum())}/{len(demo_frame)} rows were reached "
+            f"by the debut scrape ({known.mean():.1%}); "
             f"{int(demo_frame.loc[known, 'capped'].sum())} of those are capped "
             f"as of their own auction date "
             f"[source: cricbuzz profiles, reversion_years={reversion_years}]"

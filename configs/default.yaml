@@ -122,6 +122,28 @@ data:
   drop_role_leaky_columns: true
   max_role_cardinality: 24
 
+  # Outbid upper bound = next bid + one increment (review finding M10).
+  # Reads bid_increments.csv from the inputs dataset (auction/), or the
+  # BID_INCREMENTS environment variable. Absent file -> old bound, with
+  # a printed line. false turns it off.
+  bid_increments: true
+
+  # Teams that never bid on a lot but COULD NOT have (no squad slot,
+  # at the overseas cap, purse below the base price). "raise_bound":
+  # (0.01, price) on a sold lot, dropped on an unsold one. "base_price":
+  # the old (0.01, basePrice) for everyone. Teams that could bid keep
+  # (0.01, basePrice) either way (review finding H1).
+  ineligible_never_bidders: raise_bound
+
+  # Price level across editions (review finding M8). Two options, meant
+  # to be ablated against each other:
+  #   edition_context: true  adds edition_purse_lakh and edition_is_mega
+  #                          to the auction-state block (stage 1).
+  #   price_normalisation: purse  trains on prices rescaled to the 2026
+  #                          purse and maps predictions back (stage 2).
+  edition_context: false
+  price_normalisation: none
+
 training:
 
   # The ceiling, not the plan: early stopping is what ends the run.
@@ -137,6 +159,24 @@ training:
   # Worth sweeping: ~14.9k training rows but only ~1.7k non-'left',
   # so a batch of 256 carries roughly 30 informative rows.
   batch_size: 256
+
+  # Drop the last partial batch each epoch: a few rows otherwise take a
+  # full optimizer step on their own (review finding L4).
+  drop_last: true
+
+  # Training budget in OPTIMIZER STEPS instead of epochs (review M4).
+  # When set, `epochs` is derived per fold and early stopping is off.
+  # Set by src.protocol.run_fold(fixed_steps=...); null = use epochs.
+  budget_steps: null
+
+  # Cap on the class-balanced training weights, as max/min ratio
+  # (review finding L8). null = uncapped (~27x); 10 is the ablation.
+  max_weight_ratio: null
+
+  # Teams with held-out rows but no training rows (GT and LSG in a 2022
+  # fold) get the mean of the trained team embeddings rather than their
+  # random init (review finding M3). "none" leaves them as they are.
+  unseen_team_embedding: mean
 
   learning_rate: 0.0001   # 1e-4 and 1e-3 both swept; no clear winner
 
