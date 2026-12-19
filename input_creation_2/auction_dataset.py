@@ -25,6 +25,7 @@ class IPLAuctionDataset(Dataset):
         scalers=None,
         weighting="balanced",
         max_weight_ratio=None,
+        type_weights=None,
     ):
         """
         scalers : dict of BlockScaler, keyed by attrs group name, as
@@ -40,7 +41,15 @@ class IPLAuctionDataset(Dataset):
             few dozen rows steer each epoch (review finding L8). None
             (default) keeps the uncapped weights; 10 is the ablation.
 
-        weighting : "balanced" or "uniform".
+        weighting : "balanced", "uniform" or "type".
+
+            "type" weights each row by its observation type alone,
+            from `type_weights` (e.g. {"left": 1, "interval": 4,
+            "right": 4}; a missing type gets 1), rescaled to mean 1.
+            Unlike "balanced" it does not look at the price, so a
+            row's weight does not depend on its label beyond its type,
+            and one number (how much an informative row counts against
+            a never-bid one) can be chosen on earlier editions.
 
             "balanced" is the class-balanced scheme documented below
             and is what training wants.
@@ -72,9 +81,9 @@ class IPLAuctionDataset(Dataset):
             instead.
         """
 
-        if weighting not in ("balanced", "uniform"):
+        if weighting not in ("balanced", "uniform", "type"):
             raise ValueError(
-                f"weighting must be 'balanced' or 'uniform', got "
+                f"weighting must be 'balanced', 'uniform' or 'type', got "
                 f"{weighting!r}"
             )
         self.weighting = weighting
@@ -249,7 +258,18 @@ class IPLAuctionDataset(Dataset):
         # contributing equally, without that runaway effect.
         ########################################################
 
-        if self.weighting == "uniform":
+        if self.weighting == "type":
+            tw = {str(k): float(v) for k, v in (type_weights or {}).items()}
+            if any(v <= 0 for v in tw.values()):
+                raise ValueError(f"type_weights must be positive, got {tw}")
+            weights = (self.training_df["observation_type"].astype(str)
+                       .map(lambda t: tw.get(t, 1.0))
+                       .to_numpy(dtype=np.float64))
+            if len(weights):
+                weights = weights / weights.mean()
+            self.sample_weight = torch.tensor(
+                weights.astype(np.float32), dtype=torch.float32)
+        elif self.weighting == "uniform":
             # Every row counts once. See the docstring: the balanced
             # weights below are cut on label-derived price brackets,
             # which is right for training and wrong for scoring.

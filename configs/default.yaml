@@ -214,6 +214,16 @@ training:
   # (review finding L8). null = uncapped (~27x); 10 is the ablation.
   max_weight_ratio: null
 
+  # How training rows are weighted. "balanced" (default, unchanged):
+  # equal total weight per (observation type x price bracket), which
+  # makes a winner row count ~12x a never-bid row and so sets the
+  # price level (the model ran ~0.33 log high on 2025-26). "type":
+  # weight by observation type only, from type_weights, so how much an
+  # informative row counts against a never-bid one is one number that
+  # can be chosen on earlier editions. "uniform": every row 1.
+  sample_weighting: balanced
+  type_weights: {left: 1.0, interval: 4.0, right: 4.0}
+
   # Teams with held-out rows but no training rows (GT and LSG in a 2022
   # fold) get the mean of the trained team embeddings rather than their
   # random init (review finding M3). "none" leaves them as they are.

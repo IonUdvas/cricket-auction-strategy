@@ -773,3 +773,35 @@ def test_training_loop_passes_open_upper_to_the_loss():
     vt.train_one_epoch(model, [batch], Spy(),
                        torch.optim.SGD(model.parameters(), lr=0.1), "cpu")
     assert seen and seen[0].tolist() == [True, False]
+
+
+def test_type_weighting_uses_only_the_observation_type():
+    """weighting="type": one weight per observation type, mean 1, whatever the price."""
+    import numpy as np
+    import pandas as pd
+    from input_creation_2.auction_dataset import IPLAuctionDataset
+    from input_creation_2.auction_dataset_utils import build_encoders
+
+    obs = ["left"] * 6 + ["interval", "right"]
+    lower = [0.01] * 6 + [30.0, 50.0]
+    upper = [20.0, 20, 30, 50, 200, 2000, 45.0, 100.0]   # very different prices within "left"
+    df = pd.DataFrame({
+        "playerId": range(8), "team": ["CSK", "MI"] * 4, "observation_type": obs,
+        "lower": lower, "upper": upper, "winner": [False] * 7 + [True],
+        "auction_year": 2024, "f1": np.arange(8.0), "remaining_purse": 1000.0,
+        "auction_order": np.arange(8.0), "role_is_missing": 0.0,
+    })
+    df.attrs = {"player_feature_columns": ["f1"], "team_state_columns": ["remaining_purse"],
+                "auction_state_columns": ["auction_order"], "role_columns": ["role_is_missing"]}
+    enc = build_encoders(df)
+    ds = IPLAuctionDataset(df, enc, weighting="type",
+                           type_weights={"left": 1, "interval": 4, "right": 4})
+    w = ds.sample_weight.numpy()
+    assert np.isclose(w.mean(), 1.0, atol=1e-6)
+    assert len(set(np.round(w[:6], 6))) == 1, "left rows must share one weight whatever their price"
+    assert np.isclose(w[-1] / w[0], 4.0, atol=1e-5)
+
+    import inspect
+    import src.training as T
+    src = inspect.getsource(T.train_from_prepared)
+    assert "sample_weighting" in src and "type_weights" in src
