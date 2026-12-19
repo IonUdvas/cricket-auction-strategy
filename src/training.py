@@ -1181,7 +1181,9 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     train_cfg = config.get("training", {})
     train_dataset = IPLAuctionDataset(
         train_df, encoder_manager, scalers=scalers,
+        weighting=train_cfg.get("sample_weighting", "balanced") or "balanced",
         max_weight_ratio=train_cfg.get("max_weight_ratio"),
+        type_weights=train_cfg.get("type_weights"),
     )
     val_dataset = IPLAuctionDataset(
         val_df, encoder_manager, scalers=scalers, weighting=valid_weighting,

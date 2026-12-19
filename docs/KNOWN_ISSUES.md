@@ -62,7 +62,7 @@ No change needed.
 | M5 | Budget selection ignored price bias | `clearing_abs_log_bias` is one of the selection metrics | `src/protocol.py::BUDGET_METRICS` |
 | M6 | Build cache reused stale builds | Key includes table contents, input file fingerprints, the new data keys and the code version; `make_cached_run` keys on base_kwargs too | `src/sweep.py`, `src/protocol.py` |
 | M7 | `no_hindsight` ablation changed two things | Two separate ablations, in the experiment notebook | notebook |
-| M8 | No price-level context | Two options to ablate: `data.edition_context` (purse, mega flag) and `data.price_normalisation: purse` | `src/training.py` |
+| M8 | No price-level context | Two options, ablated against each other: `data.edition_context` (purse, mega flag) and `data.price_normalisation: purse`, the default since the 2023-24 ablations | `src/training.py` |
 | M10 | Outbid upper bound one increment too low | `[last_bid, next_bid + increment)` from `bid_increments.csv` (per season, derived from the trail; the steps differ by edition) | `auction_replay_engine.py`, `bid_increments.py` |
 | L1 | Retained players produce no rows | Correct as is (retention prices are not bids); documented, and covered by a test | `auction_replay_engine.py` |
 | L2 | Money float noise | Rounded to 2 decimals of a lakh | `money.py` |
