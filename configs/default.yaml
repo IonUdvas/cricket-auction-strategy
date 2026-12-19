@@ -150,11 +150,10 @@ data:
   winner_upper: max_bid
   # Optional: also cap at this multiple of the price, upper =
   # min(max bid, cap x price). null = no cap. Ablate e.g. 2 / 5 / null.
-  # 2 by default: the max bid alone is the team's purse, not a
-  # valuation (winner upper / lower had median 12x, p90 67x), and the
-  # 2023-24 ablations had cap 2 ahead of null on clearing medAE,
-  # MAD and Spearman.
-  winner_upper_cap: 2
+  # Kept null: a cap of 2 binds for almost every winner (max bid is
+  # ~12x the price at the median), which is the old [P, 2P) that E1
+  # replaced. Cap 2 / 5 stay ablations.
+  winner_upper_cap: null
 
   # Price level across editions (review finding M8). Two options, meant
   # to be ablated against each other:
