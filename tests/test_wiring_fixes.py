@@ -250,8 +250,12 @@ def test_label_dependence_of_the_balanced_weights():
         return strata.map(w).to_numpy()
 
     obs = ["right"] * 9
-    # Eight ordinary sales and one marquee lot.
-    prices = np.array([10.0, 10, 10, 10, 10, 10, 10, 10, 2700])
+    # Eight ordinary sales and one marquee lot. Quantile bins always hold
+    # equal counts, so the weights move only through ties at the bin
+    # edges: four lots at 10 make the label change visible. (Eight
+    # identical prices collapse every edge into one bin, and distinct
+    # prices give 3/3/3 either way, so neither can show anything.)
+    prices = np.array([10.0, 10, 10, 10, 20, 30, 40, 50, 2700])
 
     base = strata_weights(prices, prices * 2, obs)
     # The marquee lot sells for an ordinary price instead. NOTHING

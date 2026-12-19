@@ -150,7 +150,11 @@ data:
   winner_upper: max_bid
   # Optional: also cap at this multiple of the price, upper =
   # min(max bid, cap x price). null = no cap. Ablate e.g. 2 / 5 / null.
-  winner_upper_cap: null
+  # 2 by default: the max bid alone is the team's purse, not a
+  # valuation (winner upper / lower had median 12x, p90 67x), and the
+  # 2023-24 ablations had cap 2 ahead of null on clearing medAE,
+  # MAD and Spearman.
+  winner_upper_cap: 2
 
   # Price level across editions (review finding M8). Two options, meant
   # to be ablated against each other:
@@ -158,8 +162,10 @@ data:
   #                          to the auction-state block (stage 1).
   #   price_normalisation: purse  trains on prices rescaled to the 2026
   #                          purse and maps predictions back (stage 2).
+  # purse by default: it was the strongest ablation on 2023-24
+  # (clearing |bias| 0.14 vs 0.31, medAE 45 vs 62, NLL 1.19 vs 1.50).
   edition_context: false
-  price_normalisation: none
+  price_normalisation: purse
 
   # Home-venue Impact: how good a player is at the BIDDING team's home
   # grounds (configs/home_grounds.yaml), from the venue-impact feed
