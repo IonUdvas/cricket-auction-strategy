@@ -267,6 +267,18 @@ def summarize_predictions(preds, history=None):
         preds["predicted_sigma"].mean() / sigma_ceiling
     )
 
+    # Shared + team noise: how the variance splits (see
+    # noise_decomposition). Absent on frames from the old model.
+    if "predicted_tau" in preds.columns:
+        nd = noise_decomposition(preds)
+        if len(nd):
+            row = nd.iloc[0]
+            for k in ("mean_tau2", "mean_sigma2", "rho", "tau_mean",
+                      "tau_saturation", "share_tau_at_ceiling",
+                      "share_sigma_at_ceiling"):
+                if k in row and pd.notna(row[k]):
+                    out[k] = float(row[k])
+
     if history is not None:
         out["best_epoch"] = history.get("best_epoch")
         out["best_valid_loss"] = history.get("best_valid_loss")
@@ -280,6 +292,130 @@ def summarize_predictions(preds, history=None):
             out["final_valid_loss"] = float(history["valid"][-1]["loss"])
 
     return out
+
+
+def _lot_keys(preds):
+    return [k for k in ("auction_year", "playerId") if k in preds.columns]
+
+
+def noise_decomposition(preds, by=None, ceiling_tol=0.01):
+    """
+    How the predictive variance splits between the lot and the team.
+
+    Under log v_ij = m_ij + a_i + e_ij, a_i ~ N(0, tau_i^2),
+    e_ij ~ N(0, sigma_ij^2), per group of rows (`by`, e.g.
+    ["auction_year"]; None = one group):
+
+      mean_tau2    mean tau_i^2 over LOTS (one tau per lot)
+      mean_sigma2  mean sigma_ij^2 over rows
+      rho          mean_tau2 / (mean_tau2 + mean_sigma2): the share of
+                   a team's variance every team on the lot shares
+      share_sigma_at_ceiling / share_tau_at_ceiling
+                   rows / lots within ceiling_tol (relative) of the
+                   model's own ceiling (frame attrs sigma_ceiling,
+                   tau_ceiling)
+      sigma_saturation, tau_saturation   mean / ceiling
+
+    rho near 1: most of the "disagreement" was a mis-set market level.
+    rho near 0 with sigma still at its ceiling: teams really disagree
+    within a lot, in ways the features cannot see.
+    """
+
+    sigma_ceiling = float(preds.attrs.get("sigma_ceiling") or 1.5)
+    tau_ceiling = float(preds.attrs.get("tau_ceiling") or 0.0)
+    has_tau = "predicted_tau" in preds.columns
+    keys = _lot_keys(preds)
+
+    groups = [((), preds)] if not by else list(preds.groupby(list(by)))
+    rows = []
+    for name, g in groups:
+        sigma = g["predicted_sigma"].to_numpy(float)
+        tau_rows = (g["predicted_tau"].to_numpy(float) if has_tau
+                    else np.zeros(len(g)))
+        if keys:
+            tau_lot = (g.assign(_tau=tau_rows).groupby(keys)["_tau"]
+                       .mean().to_numpy(float))
+        else:
+            tau_lot = tau_rows
+        mt2, ms2 = float(np.mean(tau_lot ** 2)), float(np.mean(sigma ** 2))
+        row = dict(zip(by or [], name if isinstance(name, tuple) else (name,)))
+        row.update({
+            "n_rows": int(len(g)),
+            "n_lots": int(len(tau_lot)),
+            "mean_tau2": mt2,
+            "mean_sigma2": ms2,
+            "rho": mt2 / (mt2 + ms2) if (mt2 + ms2) > 0 else np.nan,
+            "tau_mean": float(np.mean(tau_lot)),
+            "sigma_mean": float(np.mean(sigma)),
+            "sigma_saturation": float(np.mean(sigma) / sigma_ceiling),
+            "share_sigma_at_ceiling": float(
+                np.mean(sigma >= sigma_ceiling * (1 - ceiling_tol))),
+            "tau_saturation": (float(np.mean(tau_lot) / tau_ceiling)
+                               if tau_ceiling > 0 else np.nan),
+            "share_tau_at_ceiling": (float(
+                np.mean(tau_lot >= tau_ceiling * (1 - ceiling_tol)))
+                if tau_ceiling > 0 else np.nan),
+        })
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def lot_nll(preds, quadrature="adaptive", num_nodes=20):
+    """
+    Held-out negative log-likelihoods from a predictions frame.
+
+      nll_marginal  mean over rows of -log P(row's interval) under the
+                    team's MARGINAL N(m, tau^2 + sigma^2): each row
+                    scored alone, the old held-out NLL's definition
+      nll_lot       -sum_i log L_i / n_rows: the JOINT likelihood of
+                    every lot (the shared effect integrated once per
+                    lot), per row so it reads on the same scale
+      nll_lot_per_lot   the same, per lot
+
+    The joint one is the likelihood the shared-effect model is fitted
+    to, and the right one to compare nested models (tau = 0 against
+    the new model) on; with tau = 0 the two coincide. Unweighted.
+    """
+
+    import torch
+    from valuation_model.losses import (
+        SharedEffectIntervalLoss, interval_log_prob, prepare_interval_inputs)
+
+    need = {"predicted_mu_effective", "predicted_sigma", "lower_bid",
+            "upper_bid"}
+    if not need <= set(preds.columns) or len(preds) == 0:
+        return {}
+
+    t = lambda a: torch.tensor(np.asarray(a, dtype=np.float64))
+    mu = t(preds["predicted_mu_effective"])
+    sigma = t(preds["predicted_sigma"])
+    tau = t(preds["predicted_tau"]) if "predicted_tau" in preds else torch.zeros_like(mu)
+    lo, up = t(preds["lower_bid"]), t(preds["upper_bid"])
+
+    keys = _lot_keys(preds)
+    if keys:
+        from valuation_model.batching import lot_ids
+        lots = torch.tensor(lot_ids(preds, keys=tuple(keys)))
+    else:
+        lots = torch.arange(len(preds))
+
+    with torch.no_grad():
+        # The total sd can pass the per-row clamp of 3 when sigma_max
+        # is raised, so the marginal is scored with a wider clamp.
+        m, s_tot, l2, u2 = prepare_interval_inputs(
+            mu, torch.sqrt(torch.clamp(sigma, 0.05, 3.0) ** 2 + tau ** 2),
+            lo, up, sigma_max=10.0)
+        marginal = -interval_log_prob(m, s_tot, l2, u2).mean()
+        loss = SharedEffectIntervalLoss(quadrature=quadrature,
+                                        num_nodes=num_nodes)
+        log_L, *_ = loss.lot_log_likelihood(mu, sigma, tau, lots, lo, up)
+
+    return {
+        "nll_marginal": float(marginal),
+        "nll_lot": float(-log_L.sum() / len(preds)),
+        "nll_lot_per_lot": float(-log_L.mean()),
+        "n_lots": int(log_L.numel()),
+    }
 
 
 def run_seeds(

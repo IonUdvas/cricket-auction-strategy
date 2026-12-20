@@ -139,6 +139,42 @@ tests/                pytest suite + standalone audit scripts
 
 ---
 
+## The valuation model: shared and team noise
+
+For lot *i* (one player in one auction) and eligible team *j*:
+
+```
+log v_ij = m_ij + a_i + e_ij      a_i  ~ N(0, tau_i^2)     shared by the lot
+                                  e_ij ~ N(0, sigma_ij^2)  the team's own
+m_ij = mu_ij + log phi_ij
+```
+
+`tau_i` is player-level uncertainty (the whole market misjudging a player),
+`sigma_ij` team-level disagreement once that level is known. Each team's
+marginal value is LogNormal(m, tau^2 + sigma^2); two teams on one lot are
+correlated with rho = tau^2 / (tau^2 + sigma^2).
+
+Switched on by `model.shared_effect: true` (off by default). Then:
+
+* `ValuationModel` grows a `tau` head on the player block, role tags and
+  auction state only (never the bidding team), bounded in `[0, tau_max]` and
+  averaged over each lot's rows; outputs gain `tau` and `sigma_total`.
+* The loss is `SharedEffectIntervalLoss`: the lot likelihood with `a_i`
+  integrated out numerically (Gauss-Legendre on each lot's posterior bracket;
+  see its docstring for why plain and mode-centred Gauss-Hermite are not
+  enough). With `tau = 0` it equals `IntervalCensoredLoss` exactly, value and
+  gradient, so `shared_effect: false` is a nested ablation.
+* Batches hold whole lots (`valuation_model/batching.py`, `LotBatchSampler`;
+  `training.lot_batching: auto`).
+* `evaluate_predictions` adds `predicted_tau`, `predicted_sigma_total` and
+  `predicted_rho`; the mean and the 3-sigma band use the total spread.
+  `predicted_sigma` stays the team-level spread.
+* `valuation_model/simulation.py` simulates the auction price with one shared
+  draw per lot; `src.experiments.noise_decomposition` and `lot_nll` report the
+  split and the joint held-out likelihood.
+
+---
+
 ## Notes on the data itself
 
 - The Cricsheet zips here are a **newer snapshot** than the unzipped copy in

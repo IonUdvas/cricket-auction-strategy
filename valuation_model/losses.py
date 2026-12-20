@@ -1,5 +1,6 @@
 import math
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -123,6 +124,102 @@ def _log_diff_ndtr(z_lo, z_hi):
     return log_hi + torch.log1p(-exp_diff)
 
 
+def interval_log_prob(mu, sigma, lower, upper, eps=1e-10, open_upper=None):
+    """
+    log P(lower <= V < upper) for log V ~ N(mu, sigma^2), elementwise.
+
+    Every argument broadcasts against the others, so the same code
+    scores one row (shape (N,)) or one row at K quadrature nodes
+    (mu of shape (N, K) against sigma / lower / upper of shape (N, 1)).
+    Pass float64: a badly-mispriced row is exactly the case where the
+    z-scores get large, and that is the case that most needs a real
+    gradient.
+
+    open_upper : bool tensor or None. Where True the row is scored as
+        P(V >= lower) with no upper end (the loss's open_right mode).
+
+    The log-probability is computed from whichever side keeps both cdf
+    evaluations away from a 0 or 1 that would lose precision on
+    subtraction:
+
+      - interval entirely at/below mu -> lower-tail log_ndtr directly
+      - interval entirely at/above mu -> mirror onto the lower tail via
+        the survival function Phi(-z)
+      - interval straddles mu -> plain subtraction is already
+        well-conditioned (neither cdf value is extreme)
+    """
+
+    log_lower = torch.log(lower)
+    log_upper = torch.log(upper)
+
+    z_lower = (log_lower - mu) / sigma
+    z_upper = (log_upper - mu) / sigma
+
+    mask_left = z_upper <= 0
+    mask_right = z_lower >= 0
+
+    log_prob_left = _log_diff_ndtr(z_lower, z_upper)
+    log_prob_right = _log_diff_ndtr(-z_upper, -z_lower)
+    log_prob_straddle = torch.log(
+        torch.clamp(_ndtr(z_upper) - _ndtr(z_lower), min=eps)
+    )
+
+    log_prob = torch.where(
+        mask_left,
+        log_prob_left,
+        torch.where(mask_right, log_prob_right, log_prob_straddle),
+    )
+
+    if open_upper is not None:
+        log_prob = torch.where(open_upper.bool(), log_ndtr(-z_lower), log_prob)
+
+    return log_prob
+
+
+def _fast_interval_log_prob(mu, sigma, lower, upper, open_upper=None):
+    """
+    interval_log_prob for searches that need no gradient (finding a
+    lot's posterior mode and bracket), on torch.special.log_ndtr. It
+    agrees with interval_log_prob to rounding where both are finite,
+    at a fraction of the cost; the loss itself is always computed with
+    interval_log_prob.
+    """
+
+    z_lower = (torch.log(lower) - mu) / sigma
+    z_upper = (torch.log(upper) - mu) / sigma
+    # Mirror intervals above the mean onto the lower tail, where
+    # log_ndtr keeps its precision.
+    right = z_lower > 0
+    a = torch.where(right, -z_upper, z_lower)
+    b = torch.where(right, -z_lower, z_upper)
+    log_b = torch.special.log_ndtr(b)
+    log_a = torch.special.log_ndtr(a)
+    diff = torch.clamp(log_a - log_b, max=0.0)
+    out = log_b + torch.log1p(-torch.clamp(torch.exp(diff), max=1.0 - 1e-12))
+    if open_upper is not None:
+        out = torch.where(open_upper.bool(),
+                          torch.special.log_ndtr(-z_lower), out)
+    return out
+
+
+def prepare_interval_inputs(mu, sigma, lower_bid, upper_bid,
+                            sigma_min=0.05, sigma_max=3.0):
+    """
+    The shape and safety handling both losses apply before scoring:
+    trailing singleton dims dropped, sigma clamped, bounds floored at
+    1e-3 and every interval given a positive width.
+    """
+
+    mu = mu.squeeze(-1)
+    sigma = torch.clamp(sigma.squeeze(-1), min=sigma_min, max=sigma_max)
+
+    lower_bid = torch.clamp(lower_bid, min=1e-3)
+    upper_bid = torch.clamp(upper_bid, min=1e-3)
+    upper_bid = torch.maximum(upper_bid, lower_bid + 1e-3)
+
+    return mu, sigma, lower_bid, upper_bid
+
+
 class IntervalCensoredLoss(nn.Module):
     """
     Unified interval likelihood loss.
@@ -163,6 +260,10 @@ class IntervalCensoredLoss(nn.Module):
     wrong the prediction is, all the way into the deep tail.
     """
 
+    # Scores rows independently: the training loop need not keep lots
+    # together or pass tau (see SharedEffectIntervalLoss).
+    needs_lots = False
+
     def __init__(self, eps=1e-10, open_right=False):
         super().__init__()
         self.eps = eps
@@ -179,80 +280,24 @@ class IntervalCensoredLoss(nn.Module):
         open_upper=None,
     ):
 
-        ########################################################
-        # Shapes
-        ########################################################
-
-        mu = mu.squeeze(-1)
-        sigma = sigma.squeeze(-1)
-
-        ########################################################
-        # Numerical safety
-        ########################################################
-
-        sigma = torch.clamp(sigma, min=0.05, max=3.0)
-
-        lower_bid = torch.clamp(lower_bid, min=1e-3)
-        upper_bid = torch.clamp(upper_bid, min=1e-3)
-
-        ########################################################
-        # Ensure valid intervals
-        ########################################################
-
-        upper_bid = torch.maximum(
-            upper_bid,
-            lower_bid + 1e-3
+        # Shapes, sigma clamp, bound floors and positive widths: shared
+        # with SharedEffectIntervalLoss so the two score a row the same.
+        mu, sigma, lower_bid, upper_bid = prepare_interval_inputs(
+            mu, sigma, lower_bid, upper_bid,
         )
 
-        ########################################################
-        # Work in float64 for the tail machinery. A badly-mispriced
-        # sample is exactly the case where z-scores get large -- and
-        # that's the case we most need a real gradient for -- so the
-        # extra range here isn't optional precision polish, it's load
-        # bearing for the fix.
-        ########################################################
-
-        mu64 = mu.double()
-        sigma64 = sigma.double()
-
-        z_lower = (torch.log(lower_bid.double()) - mu64) / sigma64
-        z_upper = (torch.log(upper_bid.double()) - mu64) / sigma64
-
-        ########################################################
-        # Log-probability of the interval, computed from whichever
-        # side keeps both cdf evaluations away from a 0 or 1 that
-        # would lose precision on subtraction:
-        #
-        #   - interval entirely at/below mu -> lower-tail log_ndtr
-        #     directly
-        #   - interval entirely at/above mu -> mirror onto the lower
-        #     tail via the survival function Phi(-z)
-        #   - interval straddles mu -> plain subtraction is already
-        #     well-conditioned (neither cdf value is extreme)
-        ########################################################
-
-        mask_left = z_upper <= 0
-        mask_right = z_lower >= 0
-
-        log_prob_left = _log_diff_ndtr(z_lower, z_upper)
-        log_prob_right = _log_diff_ndtr(-z_upper, -z_lower)
-        log_prob_straddle = torch.log(
-            torch.clamp(_ndtr(z_upper) - _ndtr(z_lower), min=self.eps)
+        log_prob = interval_log_prob(
+            mu.double(),
+            sigma.double(),
+            lower_bid.double(),
+            upper_bid.double(),
+            eps=self.eps,
+            open_upper=(
+                open_upper.reshape(mu.shape)
+                if self.open_right and open_upper is not None
+                else None
+            ),
         )
-
-        log_prob = torch.where(
-            mask_left,
-            log_prob_left,
-            torch.where(mask_right, log_prob_right, log_prob_straddle),
-        )
-
-        ########################################################
-        # Open right censoring: log P(V >= lower) = log Phi(-z_lower).
-        ########################################################
-
-        if self.open_right and open_upper is not None:
-            open_upper = open_upper.reshape(log_prob.shape).bool()
-            log_prob = torch.where(open_upper, log_ndtr(-z_lower), log_prob)
 
         ########################################################
         # Negative log-likelihood
@@ -320,4 +365,500 @@ class IntervalCensoredLoss(nn.Module):
                 float(interval_prob.numel()),
                 device=interval_prob.device,
             ),
+        }
+
+########################################################################
+# Shared + team noise: one random effect per lot.
+#
+#     log v_ij = m_ij + a_i + e_ij,   a_i ~ N(0, tau_i^2),
+#                                     e_ij ~ N(0, sigma_ij^2)
+#
+# for lot i (one player in one auction) and team j. a_i moves every
+# team's value on the lot together (the market misjudged the player);
+# e_ij is the team's own disagreement once that level is known. Given
+# a_i the rows of a lot are independent, so the lot's likelihood is a
+# one-dimensional integral over a_i:
+#
+#     L_i = integral  prod_j p_ij(a)^{w_ij}  N(a; 0, tau_i^2)  da
+#
+#     p_ij(a) = Phi((log u_ij - m_ij - a) / sigma_ij)
+#             - Phi((log l_ij - m_ij - a) / sigma_ij)
+#
+# tau_i = 0 puts all the prior mass at a = 0 and gives back the
+# independent-rows likelihood exactly; that is the nested ablation.
+########################################################################
+
+
+def _gauss_hermite(num_nodes):
+    """Physicists' Gauss-Hermite nodes x_k and log weights log w_k, for
+    integral f(x) exp(-x^2) dx ~= sum_k w_k f(x_k)."""
+
+    x, w = np.polynomial.hermite.hermgauss(int(num_nodes))
+    return x, np.log(w)
+
+
+def _lot_index(lot_index):
+    """Batch-local lot ids 0..L-1 (any integer ids in, any order)."""
+
+    lots, inverse = torch.unique(lot_index.reshape(-1), return_inverse=True)
+    return inverse, int(lots.numel())
+
+
+def _lot_mean(values, inverse, num_lots):
+    """Mean of `values` over the rows of each lot, shape (L,)."""
+
+    total = torch.zeros(num_lots, dtype=values.dtype, device=values.device)
+    total = total.index_add(0, inverse, values)
+    count = torch.zeros(num_lots, dtype=values.dtype, device=values.device)
+    count = count.index_add(0, inverse, torch.ones_like(values))
+    return total / count.clamp(min=1.0)
+
+
+class SharedEffectIntervalLoss(nn.Module):
+    """
+    Interval-censored lot likelihood with a shared, lot-level random
+    effect (docs: notebook-check/shared_team_noise.md, sections 2-3).
+
+    Inputs are per row, as for IntervalCensoredLoss, plus
+
+        tau        (N,) or (N, 1): the lot's shared-effect sd. Rows of
+                   one lot should carry the same value (the model
+                   averages its tau head per lot); it is averaged per
+                   lot here too, so a stray per-row value cannot make
+                   the integral ill-defined.
+        lot_index  (N,) integer lot ids. Every row of a lot MUST be in
+                   the batch (LotBatchSampler guarantees it): a lot
+                   split across two batches is scored as two lots and
+                   its shared effect is counted twice.
+
+    The integral over a_i is one-dimensional, and h(a) =
+    sum_j w_ij log p_ij(a) + log N(a; 0, tau^2) is CONCAVE in a: every
+    p_ij(a) is the integral of a log-concave (normal) density over an
+    interval, so it is log-concave, and so is the prior. Three rules:
+
+    quadrature="bracketed" (default). Find the mode, then the interval
+    around it where h is within 30 nats of its maximum -- by concavity
+    a single interval (see _posterior_bracket) -- and integrate on it
+    with K-point Gauss-Legendre (num_nodes, default 32):
+
+        log L_i ~= logsumexp_k [ log g_k + log((hi - lo) / 2) + h(a_k) ]
+
+    Everything outside the bracket is below e^-30 of the total.
+    Against brute-force integration on 60 random lots (sigma 0.05 to
+    1.5, tau 0.05 to 1.5, interval widths 0.02 to 1.0, 2 to 12 rows)
+    the worst error is 2e-4 nats at K = 32, 6e-5 at K = 40 and 2e-6
+    at K = 48 (the median is ~1e-11), against a lot NLL of several
+    nats.
+
+    quadrature="adaptive": Gauss-Hermite centred at a_hat and scaled by
+    the curvature there (Liu & Pierce 1994; lme4's nAGQ). Exact for a
+    near-Gaussian posterior, but an auction lot's posterior is often
+    box-shaped -- outbid rows are intervals [last bid, next bid) much
+    wider than a small sigma, so their product is flat between sharp
+    edges -- and the curvature at the mode then describes nothing.
+    The same 60 lots give errors up to 0.07 nats.
+
+    quadrature="standard": the textbook rule, nodes at sqrt(2) tau x_k
+    whatever the data say,
+
+        log L_i ~= logsumexp_k [ log w_k - log(pi)/2
+                                 + sum_j w_ij log p_ij(sqrt(2) tau_i x_k) ]
+
+    Fine when the posterior is about as wide as the prior; with many
+    narrow rows (width ~ sigma / sqrt(n_rows)) it misses the peak by
+    orders of magnitude (the tests have a case 200 nats out).
+
+    The mode and the bracket are found without gradient. The rule is
+    a valid approximation for any placement of the nodes, and its
+    gradient with the nodes held fixed is the gradient of the
+    approximation, through m, sigma and tau (tau enters through the
+    prior density).
+
+    Normalisation (normalize="rows", default): the loss is
+    -sum_i log L_i / sum_ij w_ij, i.e. per ROW rather than per lot.
+    With tau = 0 that is exactly IntervalCensoredLoss's weighted mean
+    -sum w log p / sum w on the same batch -- value and gradient --
+    so the learning rate, the gradient clip and the reported numbers
+    keep their meaning, and switching the shared effect on changes the
+    likelihood and nothing else. normalize="lots" divides by the
+    number of lots instead (the per-lot mean in the design note);
+    the two differ by a near-constant factor (rows per lot), so the
+    optimum is the same.
+
+    With type weights w_ij != 1 this is a tempered likelihood, not an
+    exact one: each row's log-probability is scaled inside the
+    integral. With the default weights (all 1) it is exact.
+
+    Lots with tau below tau_floor are scored in closed form at a = 0
+    (the independent-rows likelihood), which is the exact limit and
+    avoids dividing by a vanishing prior scale.
+    """
+
+    needs_lots = True
+
+    def __init__(
+        self,
+        eps=1e-10,
+        open_right=False,
+        num_nodes=32,
+        quadrature="bracketed",
+        normalize="rows",
+        newton_steps=8,
+        grid_points=41,
+        tau_floor=1e-4,
+    ):
+        super().__init__()
+
+        if quadrature not in ("bracketed", "adaptive", "standard"):
+            raise ValueError(
+                "quadrature must be 'bracketed', 'adaptive' or 'standard', "
+                f"got {quadrature!r}")
+        if normalize not in ("rows", "lots"):
+            raise ValueError(
+                f"normalize must be 'rows' or 'lots', got {normalize!r}")
+        if int(num_nodes) < 1:
+            raise ValueError("num_nodes must be at least 1")
+
+        self.eps = eps
+        self.open_right = open_right
+        self.num_nodes = int(num_nodes)
+        self.quadrature = quadrature
+        self.normalize = normalize
+        self.newton_steps = int(newton_steps)
+        self.grid_points = int(grid_points)
+        self.tau_floor = float(tau_floor)
+
+        xl, wl = np.polynomial.legendre.leggauss(self.num_nodes)
+        self.register_buffer(
+            "_gl_x", torch.tensor(xl, dtype=torch.float64), persistent=False)
+        self.register_buffer(
+            "_gl_log_w", torch.tensor(np.log(wl), dtype=torch.float64),
+            persistent=False)
+
+        x, log_w = _gauss_hermite(self.num_nodes)
+        self.register_buffer(
+            "_gh_x", torch.tensor(x, dtype=torch.float64), persistent=False)
+        self.register_buffer(
+            "_gh_log_w", torch.tensor(log_w, dtype=torch.float64),
+            persistent=False)
+
+    ####################################################################
+    # Building blocks
+    ####################################################################
+
+    def _row_log_prob(self, a_rows, mu, sigma, lower, upper, open_upper,
+                      fast=False):
+        """log p_ij(a) at shifts a_rows of shape (N, K)."""
+
+        if fast:
+            return _fast_interval_log_prob(
+                mu[:, None] + a_rows, sigma[:, None], lower[:, None],
+                upper[:, None],
+                open_upper=None if open_upper is None else open_upper[:, None])
+        return interval_log_prob(
+            mu[:, None] + a_rows,
+            sigma[:, None],
+            lower[:, None],
+            upper[:, None],
+            eps=self.eps,
+            open_upper=None if open_upper is None else open_upper[:, None],
+        )
+
+    def _lot_data_term(self, a_lot, inverse, num_lots, w, rows, fast=False):
+        """sum_j w_ij log p_ij(a) per lot, at lot shifts a_lot (L, K)."""
+
+        log_p = self._row_log_prob(a_lot[inverse], *rows, fast=fast)
+        out = torch.zeros(
+            num_lots, a_lot.shape[1], dtype=log_p.dtype, device=log_p.device)
+        return out.index_add(0, inverse, w[:, None] * log_p)
+
+    @staticmethod
+    def _log_prior(a, tau):
+        """log N(a; 0, tau^2), tau broadcast against a."""
+
+        return (-0.5 * (a / tau) ** 2 - torch.log(tau) - _LOG_SQRT_2PI)
+
+    @torch.no_grad()
+    def _posterior_mode(self, tau, inverse, num_lots, w, rows):
+        """
+        Mode a_hat and scale s_hat = (-h''(a_hat))^(-1/2) of
+        h(a) = data term + log prior, per lot, without gradient.
+
+        Grid start on [-8 tau, 8 tau], then Newton with a backtracking
+        line search (a step is halved until h does not decrease), so
+        a mode outside the grid -- early in training, when m is far
+        from the price -- is still reached. Derivatives come from
+        autograd on detached inputs: h is a sum of per-lot terms, so
+        the gradient of its sum is the per-lot derivative.
+        """
+
+        rows = tuple(None if r is None else r.detach() for r in rows)
+        w = w.detach()
+        tau = tau.detach()
+
+        def h_of(a):
+            return (self._lot_data_term(a[:, None], inverse, num_lots, w, rows)
+                    .squeeze(1)
+                    + self._log_prior(a, tau))
+
+        def derivatives(a):
+            with torch.enable_grad():
+                a = a.clone().requires_grad_(True)
+                h = h_of(a)
+                (grad,) = torch.autograd.grad(h.sum(), a, create_graph=True)
+                (hess,) = torch.autograd.grad(grad.sum(), a)
+            # h is concave in exact arithmetic and the prior alone
+            # contributes -1/tau^2; never let rounding say otherwise.
+            return h.detach(), grad.detach(), torch.minimum(
+                hess.detach(), -1.0 / tau ** 2)
+
+        grid = torch.linspace(
+            -8.0, 8.0, self.grid_points, dtype=tau.dtype, device=tau.device)
+        a_grid = tau[:, None] * grid[None, :]
+        h_grid = (self._lot_data_term(a_grid, inverse, num_lots, w, rows)
+                  + self._log_prior(a_grid, tau[:, None]))
+        a_hat = a_grid.gather(1, h_grid.argmax(dim=1, keepdim=True)).squeeze(1)
+
+        for _ in range(self.newton_steps):
+            h0, grad, hess = derivatives(a_hat)
+            step = torch.clamp(-grad / hess, min=-4.0 * tau, max=4.0 * tau)
+            t = torch.ones_like(a_hat)
+            for _ in range(20):
+                worse = h_of(a_hat + t * step) < h0 - 1e-12 * h0.abs()
+                if not bool(worse.any()):
+                    break
+                t = torch.where(worse, 0.5 * t, t)
+            a_hat = a_hat + t * step
+            if bool((step.abs() * t < 1e-10 * tau).all()):
+                break
+
+        _, _, hess = derivatives(a_hat)
+        # The data can only sharpen the prior, so s_hat <= tau.
+        s_hat = torch.minimum((-hess).rsqrt(), tau)
+        return a_hat, s_hat
+
+    @torch.no_grad()
+    def _posterior_bracket(self, tau, inverse, num_lots, w, rows,
+                           drop=30.0):
+        """
+        An interval [lo, hi] per lot outside which h(a) is more than
+        `drop` nats below its maximum, so the integral outside it is
+        below e^-drop of the total. No gradient.
+
+        h is concave, so its superlevel set {h >= max h - drop} is one
+        interval. Every step is one vectorised evaluation over all
+        lots (a handful in total, instead of a sequential search):
+
+          1. the mode, on a sinh-spaced grid over +-200 tau (fine near
+             0, geometric far out, so a lot priced far from m early in
+             training is still found), refined twice between the
+             best point's neighbours -- by concavity the mode lies
+             between them;
+          2. h at the mode plus and minus tau * 2^(k/4),
+             k = -48..32, and each side's end is the first offset
+             where h falls below the cut. That overshoots the exact
+             end by at most 2^(1/4), which costs the Gauss-Legendre
+             rule a little resolution and nothing else.
+
+        The search uses _fast_interval_log_prob; only the placement of
+        the nodes depends on it.
+        """
+
+        rows = tuple(None if r is None else r.detach() for r in rows)
+        w = w.detach()
+        tau = tau.detach()
+
+        def h_grid(a):
+            return (self._lot_data_term(a, inverse, num_lots, w, rows,
+                                        fast=True)
+                    + self._log_prior(a, tau[:, None]))
+
+        dev, dt = tau.device, tau.dtype
+        reach = math.asinh(200.0)
+        g = torch.sinh(torch.linspace(-reach, reach, self.grid_points + 20,
+                                      dtype=dt, device=dev))
+        a = tau[:, None] * g[None, :]
+        for _ in range(2):
+            h = h_grid(a)
+            best = h.argmax(dim=1, keepdim=True)
+            left = a.gather(1, (best - 1).clamp(min=0))
+            right = a.gather(1, (best + 1).clamp(max=a.shape[1] - 1))
+            mode = a.gather(1, best)
+            frac = torch.linspace(0.0, 1.0, self.grid_points, dtype=dt,
+                                  device=dev)[None, :]
+            a = left + (right - left) * frac
+        h = h_grid(a)
+        best = h.argmax(dim=1, keepdim=True)
+        mode = a.gather(1, best)
+        h_max = h.gather(1, best)
+
+        k = torch.arange(-48, 33, dtype=dt, device=dev)
+        offsets = tau[:, None] * torch.pow(2.0, k / 4.0)[None, :]
+        cut = h_max - drop
+        ends = []
+        for sign in (1.0, -1.0):
+            h_side = h_grid(mode + sign * offsets)
+            below = h_side < cut
+            # first offset below the cut; the largest if (impossibly)
+            # none is, since the prior alone falls 0.5 * 256^2 nats.
+            first = torch.where(
+                below.any(dim=1),
+                below.float().argmax(dim=1),
+                torch.full_like(below[:, 0], offsets.shape[1] - 1,
+                                dtype=torch.long),
+            )
+            ends.append(mode.squeeze(1)
+                        + sign * offsets.gather(1, first[:, None]).squeeze(1))
+        hi, lo = ends
+        return lo, hi
+
+    def lot_log_likelihood(
+        self,
+        mu,
+        sigma,
+        tau,
+        lot_index,
+        lower_bid,
+        upper_bid,
+        weight=None,
+        open_upper=None,
+    ):
+        """
+        log L_i per lot, float64, in the order of torch.unique(lot_index).
+
+        Returns (log_L (L,), inverse (N,), w (N,), tau_lot (L,)).
+        """
+
+        mu, sigma, lower_bid, upper_bid = prepare_interval_inputs(
+            mu, sigma, lower_bid, upper_bid,
+        )
+        inverse, num_lots = _lot_index(lot_index.to(mu.device))
+
+        mu64, sigma64 = mu.double(), sigma.double()
+        lower64, upper64 = lower_bid.double(), upper_bid.double()
+        if self.open_right and open_upper is not None:
+            open_upper = open_upper.reshape(mu.shape).bool()
+        else:
+            open_upper = None
+        rows = (mu64, sigma64, lower64, upper64, open_upper)
+
+        w = (torch.ones_like(mu64) if weight is None
+             else weight.reshape(mu.shape).double())
+
+        tau_lot = _lot_mean(tau.reshape(mu.shape).double(), inverse, num_lots)
+        degenerate = tau_lot < self.tau_floor
+        tau_safe = torch.where(
+            degenerate, torch.full_like(tau_lot, 1.0), tau_lot)
+
+        # tau = 0: the shared effect is identically zero.
+        zero = torch.zeros(num_lots, 1, dtype=mu64.dtype, device=mu64.device)
+        log_L_indep = self._lot_data_term(
+            zero, inverse, num_lots, w, rows).squeeze(1)
+
+        if bool(degenerate.all()):
+            return log_L_indep, inverse, w, tau_lot
+
+        x = self._gh_x.to(mu64.device)
+        log_wk = self._gh_log_w.to(mu64.device)
+
+        if self.quadrature == "bracketed":
+            lo, hi = self._posterior_bracket(
+                tau_safe, inverse, num_lots, w, rows)
+            half = 0.5 * (hi - lo)
+            xl = self._gl_x.to(mu64.device)
+            nodes = 0.5 * (hi + lo)[:, None] + half[:, None] * xl[None, :]
+            log_terms = (
+                self._gl_log_w.to(mu64.device)[None, :]
+                + torch.log(half)[:, None]
+                + self._log_prior(nodes, tau_safe[:, None])
+                + self._lot_data_term(nodes, inverse, num_lots, w, rows)
+            )
+        elif self.quadrature == "adaptive":
+            a_hat, s_hat = self._posterior_mode(
+                tau_safe, inverse, num_lots, w, rows)
+            nodes = a_hat[:, None] + math.sqrt(2.0) * s_hat[:, None] * x[None, :]
+            log_terms = (
+                log_wk[None, :]
+                + x[None, :] ** 2
+                + torch.log(math.sqrt(2.0) * s_hat)[:, None]
+                + self._log_prior(nodes, tau_safe[:, None])
+                + self._lot_data_term(nodes, inverse, num_lots, w, rows)
+            )
+        else:
+            nodes = math.sqrt(2.0) * tau_safe[:, None] * x[None, :]
+            log_terms = (
+                log_wk[None, :]
+                - 0.5 * math.log(math.pi)
+                + self._lot_data_term(nodes, inverse, num_lots, w, rows)
+            )
+
+        log_L_shared = torch.logsumexp(log_terms, dim=1)
+        log_L = torch.where(degenerate, log_L_indep, log_L_shared)
+        return log_L, inverse, w, tau_lot
+
+    def forward(
+        self,
+        mu,
+        sigma,
+        lower_bid,
+        upper_bid,
+        tau=None,
+        lot_index=None,
+        observation_type=None,  # kept for a uniform call signature
+        weight=None,
+        open_upper=None,
+    ):
+        if lot_index is None:
+            raise ValueError(
+                "SharedEffectIntervalLoss needs lot_index: the rows of one "
+                "lot share a random effect, so the loss must know which "
+                "rows belong together.")
+        if tau is None:
+            tau = torch.zeros_like(mu)
+
+        log_L, inverse, w, tau_lot = self.lot_log_likelihood(
+            mu, sigma, tau, lot_index, lower_bid, upper_bid,
+            weight=weight, open_upper=open_upper,
+        )
+
+        num_lots = log_L.numel()
+        num_rows = w.numel()
+
+        if self.normalize == "rows":
+            denom = w.sum().clamp(min=self.eps)
+        else:
+            denom = torch.tensor(float(max(num_lots, 1)), dtype=log_L.dtype,
+                                 device=log_L.device)
+
+        out_dtype = mu.dtype
+        loss = (-log_L.sum() / denom).to(out_dtype)
+
+        with torch.no_grad():
+            # nll is per row so it reads on the scale of the
+            # independent loss's nll (identical to it at tau = 0 with
+            # unit weights).
+            nll = (-log_L.sum() / max(num_rows, 1)).to(out_dtype)
+            nll_lot = (-log_L.mean()).to(out_dtype)
+
+            # Marginal per-row probability under N(m, tau^2 + sigma^2):
+            # what one team's interval gets once the shared effect is
+            # integrated out, the analogue of the old diagnostic.
+            m, s, lo, up = prepare_interval_inputs(
+                mu, sigma, lower_bid, upper_bid)
+            tau_rows = tau_lot[inverse]
+            s_total = torch.sqrt(s.double() ** 2 + tau_rows ** 2)
+            marginal = torch.exp(interval_log_prob(
+                m.double(), s_total, lo.double(), up.double(), eps=self.eps,
+            )).to(out_dtype)
+
+        return {
+            "loss": loss,
+            "likelihood": marginal.mean(),
+            "nll": nll,
+            "nll_per_lot": nll_lot,
+            "interval_probability": marginal.mean(),
+            "interval_loss": nll,
+            "tau_mean": tau_lot.mean().to(out_dtype).detach(),
+            "num_lots": torch.tensor(float(num_lots), device=log_L.device),
+            "num_samples": torch.tensor(float(num_rows), device=log_L.device),
         }

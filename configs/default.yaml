@@ -278,6 +278,23 @@ training:
   # Set to uniform for anything you intend to report as a likelihood.
   valid_loss_weighting: balanced
 
+  # Whole lots per batch (valuation_model/batching.py). "auto": on
+  # exactly when model.shared_effect is, whose loss needs every row of
+  # a lot in one batch. true without the shared effect is the clean
+  # ablation (same batches, independent rows); false with it raises.
+  lot_batching: auto
+
+  # The shared-effect lot likelihood integrates one random effect per
+  # lot numerically. "bracketed": Gauss-Legendre on the interval
+  # around each lot's posterior mode that holds all but e^-30 of the
+  # mass (worst error 2e-4 nats per lot at 32 nodes against brute
+  # force, 2e-6 at 48; ~13 ms per 260-row batch on CPU).
+  # "adaptive" (mode-centred Gauss-Hermite) and "standard" (plain
+  # Gauss-Hermite) are kept for comparison; both go wrong on the
+  # narrow or box-shaped posteriors auction lots produce.
+  quadrature: bracketed
+  quadrature_nodes: 32
+
 model:
 
   # player_dim, team_state_dim, auction_state_dim, num_role_features
@@ -368,3 +385,28 @@ model:
   # Bound on the auction adjustment, in log space: phi lands in
   # [e^-1.5, e^1.5] ~= [0.22, 4.5]. NOW ACTUALLY PASSED.
   max_log_phi: 1.5
+
+  ##################################################################
+  # Shared + team noise (Dec 2026). One sigma had to absorb two
+  # errors: the whole market misjudging a player (every team off the
+  # same way) and teams disagreeing about him. With the rows of a lot
+  # independent the model cannot tell them apart, and sigma sat at
+  # 0.998 of its 1.5 ceiling in the 20 Dec run. The split:
+  #
+  #   log v_ij = m_ij + a_i + e_ij,  a_i ~ N(0, tau_i^2)   per lot
+  #                                  e_ij ~ N(0, sigma_ij^2) per team
+  #
+  # tau_i comes from a head on the player block, role tags and auction
+  # state only (never the bidding team), averaged over the lot's rows.
+  # The loss is the lot likelihood with a_i integrated out
+  # (SharedEffectIntervalLoss). tau = 0 is exactly the old model, so
+  # shared_effect: false (or tau_max: 0) is the nested ablation.
+  #
+  # Off by default so no recorded result changes underneath you; the
+  # master notebook turns it on and ablates it (no_shared_effect).
+  ##################################################################
+  shared_effect: false
+  tau_max: 1.5
+  # Every lot starts here (the head is zero-initialised).
+  tau_init: 0.5
+  tau_hidden_dims: [16]
