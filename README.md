@@ -106,6 +106,24 @@ No paths are passed. Every default resolves through `data_sources`.
 When something is missing, the error names the dataset to attach rather than
 the path it wanted. `python -m data_sources` prints the whole picture.
 
+### The master notebook
+
+`notebooks/master_auction_pipeline.ipynb` runs the whole evaluation end to end on
+Kaggle: data checks, training-budget, weight and winner-bound selection, the
+2025 and 2026 reports against the base-price baselines, ablations and the
+`showcase.json` export for the front end. Upload it to Kaggle with the two
+datasets attached and a GPU. It clones this repo at a pinned commit
+(`AUCTION_REPO_REF`).
+
+* Profile `smoke` (the default; set in the §0 cell or via `MASTER_PROFILE`) takes about an hour and checks that
+  everything runs.
+* Profile `standard` is the reporting run, about 8 to 8.5 hours, under
+  Kaggle's 12-hour limit.
+
+Every setting for a report edition is chosen on the most recent earlier
+edition of the same kind (mega or mini auction), never on the report edition
+itself.
+
 ### Running off Kaggle
 
 Set `CRICKET_DATA_DIR` to a directory holding the same layout. It accepts
@@ -132,6 +150,7 @@ input_creation_2/     replay engine, player features, identity resolution
 valuation_model/      the model, losses, scaling, training loop
 src/                  training entry points, checks, multi-seed experiments
 tests/                pytest suite + standalone audit scripts
+notebooks/            the master Kaggle notebook (evaluation, ablations, showcase export)
 ```
 
 `pipelines/` was called `data/`. It was renamed because a directory called
