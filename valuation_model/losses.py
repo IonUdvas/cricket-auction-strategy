@@ -210,8 +210,13 @@ def prepare_interval_inputs(mu, sigma, lower_bid, upper_bid,
     1e-3 and every interval given a positive width.
     """
 
-    mu = mu.squeeze(-1)
-    sigma = torch.clamp(sigma.squeeze(-1), min=sigma_min, max=sigma_max)
+    # Drop a trailing singleton column, never the row dimension: a batch
+    # of one row stays shape (1,).
+    if mu.dim() > 1 and mu.shape[-1] == 1:
+        mu = mu.squeeze(-1)
+    if sigma.dim() > 1 and sigma.shape[-1] == 1:
+        sigma = sigma.squeeze(-1)
+    sigma = torch.clamp(sigma, min=sigma_min, max=sigma_max)
 
     lower_bid = torch.clamp(lower_bid, min=1e-3)
     upper_bid = torch.clamp(upper_bid, min=1e-3)
@@ -505,7 +510,9 @@ class SharedEffectIntervalLoss(nn.Module):
         normalize="rows",
         newton_steps=8,
         grid_points=41,
+        refine_points=21,
         tau_floor=1e-4,
+        fast_log_prob=True,
     ):
         super().__init__()
 
@@ -526,6 +533,8 @@ class SharedEffectIntervalLoss(nn.Module):
         self.normalize = normalize
         self.newton_steps = int(newton_steps)
         self.grid_points = int(grid_points)
+        self.refine_points = int(refine_points)
+        self.fast_log_prob = bool(fast_log_prob)
         self.tau_floor = float(tau_floor)
 
         xl, wl = np.polynomial.legendre.leggauss(self.num_nodes)
@@ -654,11 +663,17 @@ class SharedEffectIntervalLoss(nn.Module):
              training is still found), refined twice between the
              best point's neighbours -- by concavity the mode lies
              between them;
-          2. h at the mode plus and minus tau * 2^(k/4),
-             k = -48..32, and each side's end is the first offset
-             where h falls below the cut. That overshoots the exact
-             end by at most 2^(1/4), which costs the Gauss-Legendre
-             rule a little resolution and nothing else.
+          2. h at the mode plus and minus tau * 2^(k/2),
+             k = -24..16, and each side's end is the first offset
+             where h falls below the cut, refined at three ratios
+             between that offset and the one before it. The end then
+             overshoots the exact one by at most 2^(1/8), which costs
+             the Gauss-Legendre rule a little resolution and nothing
+             else.
+
+        Grid sizes: grid_points on the sinh grid, refine_points in each
+        refinement; 41 + 2 x 21 + 2 x 41 + 6 evaluations per row in all
+        (the first version used 61 + 2 x 41 + 2 x 81).
 
         The search uses _fast_interval_log_prob; only the placement of
         the nodes depends on it.
@@ -675,40 +690,54 @@ class SharedEffectIntervalLoss(nn.Module):
 
         dev, dt = tau.device, tau.dtype
         reach = math.asinh(200.0)
-        g = torch.sinh(torch.linspace(-reach, reach, self.grid_points + 20,
+        g = torch.sinh(torch.linspace(-reach, reach, self.grid_points,
                                       dtype=dt, device=dev))
         a = tau[:, None] * g[None, :]
+        frac = torch.linspace(0.0, 1.0, self.refine_points, dtype=dt,
+                              device=dev)[None, :]
         for _ in range(2):
             h = h_grid(a)
             best = h.argmax(dim=1, keepdim=True)
             left = a.gather(1, (best - 1).clamp(min=0))
             right = a.gather(1, (best + 1).clamp(max=a.shape[1] - 1))
-            mode = a.gather(1, best)
-            frac = torch.linspace(0.0, 1.0, self.grid_points, dtype=dt,
-                                  device=dev)[None, :]
             a = left + (right - left) * frac
         h = h_grid(a)
         best = h.argmax(dim=1, keepdim=True)
         mode = a.gather(1, best)
         h_max = h.gather(1, best)
 
-        k = torch.arange(-48, 33, dtype=dt, device=dev)
-        offsets = tau[:, None] * torch.pow(2.0, k / 4.0)[None, :]
+        # Offsets tau * 2^(k/2), k = -24..16, both sides in one call.
+        k = torch.arange(-24, 17, dtype=dt, device=dev)
+        offsets = tau[:, None] * torch.pow(2.0, k / 2.0)[None, :]
+        n_off = offsets.shape[1]
         cut = h_max - drop
-        ends = []
-        for sign in (1.0, -1.0):
-            h_side = h_grid(mode + sign * offsets)
-            below = h_side < cut
+        h_both = h_grid(torch.cat([mode + offsets, mode - offsets], dim=1))
+        below = h_both < cut
+        coarse = []
+        for side in (0, 1):
+            b = below[:, side * n_off:(side + 1) * n_off]
             # first offset below the cut; the largest if (impossibly)
             # none is, since the prior alone falls 0.5 * 256^2 nats.
             first = torch.where(
-                below.any(dim=1),
-                below.float().argmax(dim=1),
-                torch.full_like(below[:, 0], offsets.shape[1] - 1,
-                                dtype=torch.long),
+                b.any(dim=1),
+                b.float().argmax(dim=1),
+                torch.full_like(b[:, 0], n_off - 1, dtype=torch.long),
             )
-            ends.append(mode.squeeze(1)
-                        + sign * offsets.gather(1, first[:, None]).squeeze(1))
+            coarse.append(offsets.gather(1, first[:, None]))
+        # Refine each end between the last offset above the cut and the
+        # first below it, at ratios 2^(-3/8), 2^(-1/4), 2^(-1/8) of the
+        # latter: the end then overshoots by at most 2^(1/8).
+        ratio = torch.pow(2.0, torch.tensor([-3.0, -2.0, -1.0], dtype=dt,
+                                            device=dev) / 8.0)[None, :]
+        fine = [c * ratio for c in coarse]
+        h_fine = h_grid(torch.cat([mode + fine[0], mode - fine[1]], dim=1))
+        ends = []
+        for side, sign in ((0, 1.0), (1, -1.0)):
+            b = h_fine[:, 3 * side:3 * side + 3] < cut
+            cand = torch.cat([fine[side], coarse[side]], dim=1)
+            b = torch.cat([b, torch.ones_like(b[:, :1])], dim=1)
+            end = cand.gather(1, b.float().argmax(dim=1, keepdim=True))
+            ends.append(mode.squeeze(1) + sign * end.squeeze(1))
         hi, lo = ends
         return lo, hi
 
@@ -750,13 +779,18 @@ class SharedEffectIntervalLoss(nn.Module):
         tau_safe = torch.where(
             degenerate, torch.full_like(tau_lot, 1.0), tau_lot)
 
-        # tau = 0: the shared effect is identically zero.
-        zero = torch.zeros(num_lots, 1, dtype=mu64.dtype, device=mu64.device)
-        log_L_indep = self._lot_data_term(
-            zero, inverse, num_lots, w, rows).squeeze(1)
+        # tau = 0: the shared effect is identically zero. Only computed
+        # when some lot needs it.
+        any_degenerate = bool(degenerate.any())
+        if any_degenerate:
+            zero = torch.zeros(num_lots, 1, dtype=mu64.dtype,
+                               device=mu64.device)
+            log_L_indep = self._lot_data_term(
+                zero, inverse, num_lots, w, rows).squeeze(1)
+            if bool(degenerate.all()):
+                return log_L_indep, inverse, w, tau_lot
 
-        if bool(degenerate.all()):
-            return log_L_indep, inverse, w, tau_lot
+        fast = self.fast_log_prob
 
         x = self._gh_x.to(mu64.device)
         log_wk = self._gh_log_w.to(mu64.device)
@@ -771,7 +805,8 @@ class SharedEffectIntervalLoss(nn.Module):
                 self._gl_log_w.to(mu64.device)[None, :]
                 + torch.log(half)[:, None]
                 + self._log_prior(nodes, tau_safe[:, None])
-                + self._lot_data_term(nodes, inverse, num_lots, w, rows)
+                + self._lot_data_term(nodes, inverse, num_lots, w, rows,
+                                      fast=fast)
             )
         elif self.quadrature == "adaptive":
             a_hat, s_hat = self._posterior_mode(
@@ -793,6 +828,8 @@ class SharedEffectIntervalLoss(nn.Module):
             )
 
         log_L_shared = torch.logsumexp(log_terms, dim=1)
+        if not any_degenerate:
+            return log_L_shared, inverse, w, tau_lot
         log_L = torch.where(degenerate, log_L_indep, log_L_shared)
         return log_L, inverse, w, tau_lot
 
@@ -847,8 +884,8 @@ class SharedEffectIntervalLoss(nn.Module):
                 mu, sigma, lower_bid, upper_bid)
             tau_rows = tau_lot[inverse]
             s_total = torch.sqrt(s.double() ** 2 + tau_rows ** 2)
-            marginal = torch.exp(interval_log_prob(
-                m.double(), s_total, lo.double(), up.double(), eps=self.eps,
+            marginal = torch.exp(_fast_interval_log_prob(
+                m.double(), s_total, lo.double(), up.double(),
             )).to(out_dtype)
 
         return {
