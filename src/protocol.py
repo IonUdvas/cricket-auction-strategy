@@ -424,7 +424,8 @@ def select_budget_nested(run, report_year, budgets_steps, seeds=(0, 1, 2),
 def seed_ensemble(results):
     """
     One prediction frame from several seeds of the same fold: the mean
-    log-valuation (mu_effective) and the root-mean sigma, per row.
+    log-valuation (mu_effective) and the root-mean sigma (and tau, with
+    the shared lot effect), per row.
 
     Averaging over seeds smooths exactly the run-to-run swings that make
     a single seed look over- or under-trained, and costs nothing beyond
@@ -448,11 +449,23 @@ def seed_ensemble(results):
     out["predicted_log_phi"] = mu - out["predicted_mu"]
     out["predicted_phi"] = np.exp(out["predicted_log_phi"])
     out["predicted_sigma"] = sigma
+    # Shared lot effect: tau is root-mean-squared over seeds like sigma
+    # (it is one value per lot in every seed, so it stays one per lot),
+    # and the single-team mean and band use the total spread.
+    total = sigma
+    if all("predicted_tau" in f.columns for f in frames):
+        tau = np.sqrt(np.mean([f["predicted_tau"].to_numpy() ** 2
+                               for f in frames], axis=0))
+        total = np.sqrt(sigma ** 2 + tau ** 2)
+        out["predicted_tau"] = tau
+        out["predicted_sigma_total"] = total
+        out["predicted_rho"] = np.where(total > 0, tau ** 2 / np.maximum(
+            total ** 2, 1e-300), 0.0)
     out["predicted_median_value"] = np.exp(mu)
-    out["predicted_mean_value"] = np.exp(np.clip(mu + 0.5 * sigma ** 2,
+    out["predicted_mean_value"] = np.exp(np.clip(mu + 0.5 * total ** 2,
                                                  None, 700.0))
-    out["predicted_band_low"] = np.exp(np.clip(mu - 3 * sigma, -700, 700))
-    out["predicted_band_high"] = np.exp(np.clip(mu + 3 * sigma, -700, 700))
+    out["predicted_band_low"] = np.exp(np.clip(mu - 3 * total, -700, 700))
+    out["predicted_band_high"] = np.exp(np.clip(mu + 3 * total, -700, 700))
     out["within_interval"] = (
         (out["predicted_median_value"] >= out["lower_bid"])
         & (out["predicted_median_value"] <= out["upper_bid"]))

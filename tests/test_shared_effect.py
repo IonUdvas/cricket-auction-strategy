@@ -511,3 +511,18 @@ def test_config_switches():
         st.lot_batching_on(cfg)
     cfg = {"model": {"shared_effect": False}, "training": {"lot_batching": True}}
     assert st.lot_batching_on(cfg)
+
+
+def test_seed_ensemble_carries_tau_and_uses_the_total_spread():
+    from src.protocol import seed_ensemble
+    base = pd.DataFrame({"team": ["A", "B"], "predicted_mu_effective": [3.0, 3.5],
+                         "predicted_mu": [3.0, 3.5], "predicted_sigma": [0.6, 0.8],
+                         "predicted_tau": [0.5, 0.5], "lower_bid": [1.0, 1.0],
+                         "upper_bid": [2.0, 2.0]})
+    other = base.assign(predicted_tau=[0.7, 0.7], predicted_sigma=[0.8, 0.6])
+    out = seed_ensemble([{"val_predictions": base}, {"val_predictions": other}])
+    tau = math.sqrt((0.25 + 0.49) / 2)
+    assert out["predicted_tau"].tolist() == pytest.approx([tau, tau])
+    tot = np.sqrt(out["predicted_sigma"] ** 2 + tau ** 2)
+    np.testing.assert_allclose(out["predicted_band_high"],
+                               np.exp(out["predicted_mu_effective"] + 3 * tot))
