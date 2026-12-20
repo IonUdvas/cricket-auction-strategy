@@ -160,6 +160,11 @@ class LookaheadParams:
     """
     role_penalty   (R,) lambda_m: cost of ending one player short in role m
     squad_penalty  lambda_q: cost per player short of the minimum squad
+    must_penalty   lambda for a role a team marks must-fill (role_tiers in
+                   lookahead_replay); the other roles keep role_penalty
+    bench_factor   share of his value a player keeps for a team when he
+                   fills none of its open roles (he would mostly sit on
+                   the bench); 1 = no discount
     money_weight   alpha: value of a lakh kept
     kappa          risk shading on value: v = exp(mu + s^2/2 - kappa s)
     solver         "highs" (LP, exact duals) or "greedy" (fast, no duals)
@@ -171,6 +176,8 @@ class LookaheadParams:
     role_penalty: np.ndarray = field(
         default_factory=lambda: np.full(NUM_ROLES, 100.0))
     squad_penalty: float = 200.0
+    must_penalty: float = 1000.0
+    bench_factor: float = 1.0
     money_weight: float = 1.0
     kappa: float = 0.25
     solver: str = "highs"
@@ -184,6 +191,8 @@ class LookaheadParams:
             raise ValueError("role_penalty must be >= 0")
         if self.squad_penalty < 0:
             raise ValueError("squad_penalty must be >= 0")
+        if not 0.0 <= self.bench_factor <= 1.0:
+            raise ValueError("bench_factor must lie in [0, 1]")
         if not self.money_weight > 0:
             raise ValueError(
                 "money_weight (alpha) must be > 0: with alpha = 0 a lakh "
@@ -205,6 +214,8 @@ class LookaheadParams:
         return cls(
             role_penalty=lam,
             squad_penalty=float(cfg.get("squad_penalty", 200.0)),
+            must_penalty=float(cfg.get("must_penalty", 1000.0)),
+            bench_factor=float(cfg.get("bench_factor", 1.0)),
             money_weight=float(cfg.get("money_weight", 1.0)),
             kappa=float(cfg.get("kappa", 0.25)),
             solver=str(cfg.get("solver", "highs")),
@@ -236,6 +247,18 @@ def role_deficit(bought, targets=None, roles=ROLES):
         max(0.0, float(targets.get(r, 0)) - float(bought.get(r, 0)))
         for r in roles
     ])
+
+
+def need_adjusted_value(value, roles, deficit, bench_factor):
+    """
+    value * bench_factor for players who fill none of the open roles
+    (deficit > 0), value unchanged for those who fill at least one.
+    roles (M, R) or (R,); value (M,) or scalar.
+    """
+    roles = np.atleast_2d(np.asarray(roles, float))
+    fills = (roles @ (np.asarray(deficit, float) > 0).astype(float)) > 0
+    out = np.asarray(value, float) * np.where(fills, 1.0, float(bench_factor))
+    return out if np.ndim(value) else float(out[0])
 
 
 def risk_adjusted_value(mu, sigma, kappa=0.25):

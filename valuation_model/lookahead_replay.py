@@ -47,9 +47,12 @@ lot as rivals drop out. `rival_shift` moves every rival's log value
 from __future__ import annotations
 
 import time
+import warnings
 
 import numpy as np
 import pandas as pd
+
+from dataclasses import replace
 
 from input_creation_2.archetypes import ARCHETYPE_TARGETS, tags_for
 from valuation_model.lookahead import (
@@ -59,6 +62,7 @@ from valuation_model.lookahead import (
     Pool,
     TeamState,
     continuation_value,
+    need_adjusted_value,
     reservation_price,
     risk_adjusted_value,
 )
@@ -67,8 +71,10 @@ from valuation_model.lookahead import (
 REQUIRED_COLUMNS = (
     "auction_order", "playerId", "team", "basePrice", "isPlayerOverseas",
     "remaining_purse", "remaining_slots", "players_bought",
-    "overseas_bought", "predicted_mu", "predicted_sigma",
+    "overseas_bought",
 )
+# Needed by run_lookahead unless planning values are passed in directly.
+PREDICTION_COLUMNS = ("predicted_mu", "predicted_sigma")
 
 # Team-state columns evaluate_predictions does not carry. None of them
 # is money, so they are unaffected by price normalisation and can be
@@ -180,17 +186,21 @@ class EditionArrays:
         # Intrinsic valuation of each player to each team. A team's row
         # is missing only where it could not bid on an unsold lot; the
         # lot's mean over teams stands in (the intrinsic tower differs by
-        # team only through the embedding).
-        mu = grid(f["predicted_mu"])
-        sig = grid(f["predicted_sigma"])
+        # team only through the embedding). A frame without predictions
+        # (a replay of the trail alone, for the war model) gets NaN.
+        self.has_predictions = all(c in f.columns for c in PREDICTION_COLUMNS)
+        nan_grid = np.full((L, K), np.nan)
+        mu = grid(f["predicted_mu"]) if self.has_predictions else nan_grid.copy()
+        sig = grid(f["predicted_sigma"]) if self.has_predictions else nan_grid.copy()
         tau = grid(f["predicted_tau"]) if "predicted_tau" in f else np.zeros((L, K))
-        for g in (mu, sig, tau):
-            lot_mean = np.nanmean(np.where(np.isnan(g), np.nan, g), axis=1)
-            fill = np.where(np.isnan(lot_mean), 0.0, lot_mean)
-            g[:] = np.where(np.isnan(g), fill[:, None], g)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for g in (mu, sig, tau):
+                lot_mean = np.nanmean(g, axis=1)
+                g[:] = np.where(np.isnan(g), lot_mean[:, None], g)
         self.mu = mu
         self.sigma = sig
-        self.tau = np.nanmean(tau, axis=1)  # one tau per lot
+        self.tau = np.nan_to_num(np.nanmean(tau, axis=1))  # one tau per lot
         self.sigma_total = np.sqrt(sig ** 2 + self.tau[:, None] ** 2)
 
         # Team state before each lot. A team's state changes only at a
@@ -217,6 +227,22 @@ class EditionArrays:
         self.max_bid = self.purse - self.reserve * np.maximum(
             self.min_squad_size - self.bought - 1, 0)
         self.overseas_room = np.maximum(self.overseas_limit - self.overseas_bought, 0)
+        self.min_base = float(np.nanmin(self.base))
+
+        # Players carrying each role from lot j to the end of the list,
+        # lot j included. The order is known before the auction.
+        self.supply_from = np.cumsum(self.roles[::-1], axis=0)[::-1]
+
+        # OUTCOMES. Only the war model's training table reads these; the
+        # lookahead never does (tests/test_lookahead.py perturbs them).
+        lot_rows = f.sort_values("auction_order").drop_duplicates("auction_order")
+        self.price = (pd.to_numeric(lot_rows["auctionPrice"], errors="coerce")
+                      .to_numpy(float) if "auctionPrice" in f else np.full(L, np.nan))
+        if "auctionStatus" in f:
+            self.sold = (lot_rows["auctionStatus"].astype(str).str.lower()
+                         .eq("sold").to_numpy())
+        else:
+            self.sold = np.isfinite(self.price)
 
     def team_state(self, i, k):
         return TeamState(
@@ -265,10 +291,67 @@ def price_to_beat(arrays, i, future, draws_z, draws_a, rival_shift=0.0):
     return price
 
 
+def team_params(params, tiers=None):
+    """
+    Per-team penalties from tiers {"must": [roles], "ignore": [roles]}:
+    a must-fill role costs params.must_penalty per player short, an
+    ignored role nothing, every other role keeps params.role_penalty.
+    """
+    if not tiers:
+        return params
+    lam = np.asarray(params.role_penalty, float).copy()
+    for tier, value in (("must", params.must_penalty), ("ignore", 0.0)):
+        for role in tiers.get(tier, ()):
+            if role not in ROLES:
+                raise ValueError(f"unknown archetype {role!r} in {tier} tier")
+            lam[ROLES.index(role)] = value
+    return replace(params, role_penalty=lam)
+
+
+class WarPricer:
+    """
+    Planning prices from a fitted WarModel, for one team at one lot:
+    rivals-only demand and purse features from the state at that lot,
+    the war quantile for players who fill one of the team's open roles
+    (the war chest) and the median for everyone else.
+    """
+
+    def __init__(self, arrays, model, quantile=0.8, mega=False):
+        from valuation_model.war_model import lot_features, mixture_quantile
+        self._features = lot_features
+        self._quantile = mixture_quantile
+        self.arrays = arrays
+        self.model = model
+        self.quantile = float(quantile)
+        self.mega = bool(mega)
+        self.use_quality = any(f in model.features for f in ("q1", "q2"))
+
+    def mixture(self, i, lots, k):
+        feats = self._features(self.arrays, i, lots, exclude_team=k,
+                               mega=self.mega, use_quality=self.use_quality)
+        return self.model.predict(feats)
+
+    def prices(self, i, lots, k):
+        """(planning price, median, war quantile, P(contested)) for `lots`."""
+        lots = np.asarray(lots, int)
+        if len(lots) == 0:
+            z = np.zeros(0)
+            return z, z, z, z
+        mix = self.mixture(i, lots, k)
+        base = self.arrays.base[lots]
+        args = (base, mix["p_contested"].to_numpy(), mix["mult_mean"].to_numpy(),
+                mix["mult_sd"].to_numpy())
+        median = self._quantile(0.5, *args)
+        war = self._quantile(self.quantile, *args)
+        needed = (self.arrays.roles[lots] @ (self.arrays.deficit[i, k] > 0)) > 0
+        return np.where(needed, war, median), median, war, args[1]
+
+
 def run_lookahead(frame, tag_table, params=None, targets=None,
                   min_squad_size=18, overseas_limit=8,
                   slot_reserve_price=None, price_draws=256, rival_shift=0.0,
-                  seed=0, verbose=False):
+                  seed=0, verbose=False, war_model=None, war_quantile=0.8,
+                  mega=False, role_tiers=None, values=None, teams=None):
     """
     The lookahead ceiling of every eligible team on every lot of one
     edition. Returns one row per (lot, team):
@@ -284,6 +367,22 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
         money_dual       pi, the price of the team's money
         continuation     V(now)
         solves, method
+
+    war_model    a fitted war_model.WarModel. When given, the price a team
+                 plans with for a later lot comes from it: the
+                 `war_quantile` of the war-price mixture for players who
+                 fill one of the team's open roles (money kept back for a
+                 possible bidding war), the median for the rest. Without
+                 it, prices are simulated from the network's intrinsic
+                 values (price_draws, rival_shift). With it the output
+                 also has p_contested and price_war for the lot itself.
+    mega         the edition is a mega auction (a war-model feature)
+    role_tiers   {team: {"must": [roles], "ignore": [roles]}}
+    values       (L, K) planning values in place of the network's
+                 (lots in auction order, teams sorted); for backtests on
+                 a replay without predictions
+    teams        only compute these teams' ceilings (others are skipped,
+                 but still count as rivals)
     """
     params = params or LookaheadParams()
     arr = EditionArrays(frame, tag_table, targets=targets,
@@ -291,20 +390,38 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
                         overseas_limit=overseas_limit,
                         slot_reserve_price=slot_reserve_price)
     L, K = arr.mu.shape
-    rng = np.random.default_rng(seed)
-    draws_z = rng.standard_normal((int(price_draws), L, K))
-    draws_a = rng.standard_normal((int(price_draws), L))
-    value = risk_adjusted_value(arr.mu, arr.sigma_total, params.kappa)
+    if values is not None:
+        value = np.asarray(values, float)
+        if value.shape != (L, K):
+            raise ValueError(f"values must be {(L, K)}, got {value.shape}")
+    elif arr.has_predictions:
+        value = risk_adjusted_value(arr.mu, arr.sigma_total, params.kappa)
+    else:
+        raise KeyError(f"the frame needs {PREDICTION_COLUMNS} or pass values=")
+
+    pricer = (WarPricer(arr, war_model, war_quantile, mega)
+              if war_model is not None else None)
+    if pricer is None:
+        rng = np.random.default_rng(seed)
+        draws_z = rng.standard_normal((int(price_draws), L, K))
+        draws_a = rng.standard_normal((int(price_draws), L))
+
+    per_team = {t: team_params(params, (role_tiers or {}).get(t))
+                for t in arr.teams}
+    wanted = set(arr.teams if teams is None else teams)
 
     records = []
     started = time.time()
     for i in range(L):
         future = np.arange(i + 1, L)
-        prices = price_to_beat(arr, i, future, draws_z, draws_a, rival_shift)
-        here = price_to_beat(arr, i, np.array([i]), draws_z, draws_a,
-                             rival_shift)[0]
+        if pricer is None:
+            prices = price_to_beat(arr, i, future, draws_z, draws_a, rival_shift)
+            here = price_to_beat(arr, i, np.array([i]), draws_z, draws_a,
+                                 rival_shift)[0]
         elig_i = arr.eligible_now(i)[i]
         for k, team in enumerate(arr.teams):
+            if team not in wanted:
+                continue
             row = {
                 "auction_year": arr.year,
                 "auction_order": arr.order[i],
@@ -312,19 +429,34 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
                 "team": team,
                 "has_row": bool(arr.has_row[i, k]),
                 "value": float(value[i, k]),
-                "price_to_beat": float(here[k]),
             }
+            if pricer is None:
+                row["price_to_beat"] = float(here[k])
+            else:
+                _, med_i, war_i, p_i = pricer.prices(i, [i], k)
+                row.update(price_to_beat=float(med_i[0]),
+                           price_war=float(war_i[0]),
+                           p_contested=float(p_i[0]))
             if not elig_i[k]:
                 row.update(eligible=False, reservation=0.0, ceiling=0.0,
                            need_relief=np.nan, money_dual=np.nan,
                            continuation=np.nan, solves=0, method="ineligible")
                 records.append(row)
                 continue
-            pool = Pool(value=value[future, k], price=prices[:, k],
-                        roles=arr.roles[future], overseas=arr.overseas[future])
+            plan_price = (prices[:, k] if pricer is None
+                          else pricer.prices(i, future, k)[0])
             state = arr.team_state(i, k)
-            c = reservation_price(value[i, k], arr.roles[i], arr.overseas[i],
-                                  arr.base[i], state, pool, params)
+            tp = per_team[team]
+            pool = Pool(value=need_adjusted_value(value[future, k],
+                                                  arr.roles[future],
+                                                  state.deficit, tp.bench_factor),
+                        price=plan_price, roles=arr.roles[future],
+                        overseas=arr.overseas[future])
+            v_i = need_adjusted_value(value[i, k], arr.roles[i], state.deficit,
+                                      tp.bench_factor)
+            row["value_for_team"] = float(v_i)
+            c = reservation_price(v_i, arr.roles[i], arr.overseas[i],
+                                  arr.base[i], state, pool, tp)
             row.update(eligible=c.eligible, reservation=c.reservation,
                        ceiling=c.ceiling, need_relief=c.need_relief,
                        money_dual=c.money_dual, continuation=c.continuation,
@@ -487,18 +619,27 @@ def calibrate(frame, tag_table, base_params=None, penalty_scales=(0.5, 1, 2, 4),
 
 
 def lookahead_for_result(result, config=None, archetype_df=None, params=None,
-                         verbose=False, **run_kwargs):
+                         verbose=False, war_model=None, **run_kwargs):
     """
     Run the lookahead on a trained holdout run, edition by edition.
 
-    result : what run_training_pipeline_with_holdout / train_from_prepared
-             return (needs val_predictions and val_dataset)
-    config : the loaded config; its `lookahead` block gives the params
-             and data.min_squad_size the minimum squad
+    result    : what run_training_pipeline_with_holdout / train_from_prepared
+                return (needs val_predictions and val_dataset; train_df
+                too when the war model is fitted here)
+    config    : the loaded config; its `lookahead` block gives the params,
+                war_model, war_quantile and role_tiers, and
+                data.min_squad_size the minimum squad
+    war_model : None to simulate prices from the network's values, a
+                fitted war_model.WarModel, or "fit" to fit one on the
+                run's training editions (result["train_df"]), which come
+                before the held-out ones. Default: lookahead.war_model
+                from the config ("fit" or "none").
     Returns (lookahead rows for every held-out edition, comparison table
-    with one block per edition).
+    with one block per edition). With a war model, the rows' attrs carry
+    its coefficients under "war_model".
     """
     from input_creation_2.archetypes import build_archetype_tags
+    from valuation_model.war_model import MEGA_AUCTION_SEASONS, fit_war_model
 
     if archetype_df is None:
         from src.training import default_archetype_df
@@ -513,6 +654,21 @@ def lookahead_for_result(result, config=None, archetype_df=None, params=None,
     look_cfg = config.get("lookahead", {}) or {}
     run_kwargs.setdefault("price_draws", look_cfg.get("price_draws", 256))
     run_kwargs.setdefault("rival_shift", look_cfg.get("rival_shift", 0.0))
+    run_kwargs.setdefault("war_quantile", look_cfg.get("war_quantile", 0.8))
+    run_kwargs.setdefault("role_tiers", look_cfg.get("role_tiers") or None)
+
+    if war_model is None:
+        war_model = look_cfg.get("war_model", "none")
+    if isinstance(war_model, str):
+        if war_model == "none":
+            war_model = None
+        elif war_model == "fit":
+            war_model = fit_war_model(
+                _season_money(result["train_df"], result), tag_table,
+                min_squad_size=run_kwargs["min_squad_size"])
+        else:
+            raise ValueError(f"lookahead.war_model must be 'fit' or 'none', "
+                             f"got {war_model!r}")
 
     preds = attach_team_state(result["val_predictions"],
                               result["val_dataset"].training_df)
@@ -522,9 +678,26 @@ def lookahead_for_result(result, config=None, archetype_df=None, params=None,
     for year in years:
         frame = preds if year is None else preds[preds["auction_year"] == year]
         out = run_lookahead(frame, tag_table, params=params, verbose=verbose,
-                            **run_kwargs)
+                            war_model=war_model,
+                            mega=year in MEGA_AUCTION_SEASONS, **run_kwargs)
         table = compare_with_model(out, frame)
         table.insert(0, "auction_year", year)
         outs.append(out)
         tables.append(table)
-    return pd.concat(outs, ignore_index=True), pd.concat(tables)
+    rows = pd.concat(outs, ignore_index=True)
+    if war_model is not None:
+        rows.attrs["war_model"] = war_model.coefficients().to_dict()
+    return rows, pd.concat(tables)
+
+
+def _season_money(frame, result):
+    """remaining_purse back in each season's own money if the run
+    normalised prices (basePrice and auctionPrice are never scaled)."""
+    if result.get("price_normalisation", "none") != "purse":
+        return frame
+    from src.training import price_scale
+
+    out = frame.copy()
+    out["remaining_purse"] = (pd.to_numeric(out["remaining_purse"], errors="coerce")
+                              / price_scale(out))
+    return out

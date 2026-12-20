@@ -437,6 +437,17 @@ lookahead:
     default: 100.0
   # Lakh lost per player short of data.min_squad_size.
   squad_penalty: 200.0
+  # Per-team tiers: a "must" role costs must_penalty per player short
+  # (set it on the scale of a bidding-war price, or the plan gives the
+  # role up instead of saving for it); an "ignore" role costs nothing.
+  # role_tiers:
+  #   CSK: {must: [wrist_spin, wicketkeeper], ignore: [opener]}
+  role_tiers: {}
+  must_penalty: 1000.0
+  # Value multiplier for a player who fills none of the team's open
+  # roles: 1.0 values him as the network does; lower marks down players
+  # the team does not need, so it keeps money for the ones it does.
+  bench_factor: 0.5
   # alpha: value of a lakh kept (unspent purse carries over).
   money_weight: 1.0
   # Planning value v = exp(mu + s^2/2 - kappa s), s = total sd.
@@ -448,6 +459,13 @@ lookahead:
   price_draws: 256
   # Shift on every rival's log value in that simulation (calibration).
   rival_shift: 0.0
+  # War-price model (valuation_model/war_model.py): "fit" fits it on the
+  # run's training editions and plans future prices from it instead of
+  # the simulation above; "none" keeps the simulation.
+  war_model: fit
+  # Quantile of the war-price mixture planned for players who fill an
+  # open role (the war chest); everyone else is planned at the median.
+  war_quantile: 0.8
   tol: 0.5
   max_newton: 8
   bisection_steps: 12

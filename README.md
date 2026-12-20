@@ -129,7 +129,8 @@ pipelines/            code that BUILDS data. Holds no data.
   build_shot_attributes.py      shot-quality feeds -> ball_attributes.parquet
   identity/                     tools for curating cricinfo_resolution.csv
 input_creation_2/     replay engine, player features, identity resolution
-valuation_model/      the model, losses, scaling, training loop, lookahead
+valuation_model/      the model, losses, scaling, training loop, lookahead,
+                      war-price model, target board
 src/                  training entry points, checks, multi-seed experiments
 tests/                pytest suite + standalone audit scripts
 ```
@@ -216,6 +217,49 @@ one edition (use the one before the edition you report). Settings live in the
 `lookahead` block of `configs/default.yaml`. The driver never reads a later
 lot's outcome, effective valuation or team state (`tests/test_lookahead.py`
 checks this).
+
+### Bidding wars, the war chest and the target board
+
+Prices for squad fillers are bimodal. In the six mini auctions 2019–2026, two
+thirds of the uncapped Indians sold went at base to one bidder, but 19% went
+for 5× base or more and 11% for 10× or more. Planning every future lot at its
+median price therefore budgets base for exactly the players a war is fought
+over. Three pieces deal with it:
+
+- **War-price model** (`valuation_model/war_model.py`). Price = base with
+  probability 1 − p, else base · exp(N(m, s²)). p is a ridge logistic and
+  (m, s) a ridge regression, on features known before the lot: base, the
+  edition's lowest-base Indian flag, overseas, mega, progress, eligible
+  teams, teams short of one of his roles, role scarcity, and how deep the
+  second-richest interested purse goes. When the lookahead plans for a team,
+  demand and purse come from its rivals only. `fit_war_model(frames,
+  tag_table)` fits it on past replays; `backtest(table, year)` scores one
+  edition from a fit on the earlier ones.
+- **War chest.** With `war_model` set, a later player who fills one of the
+  team's open roles is planned at the `war_quantile` (0.8) of that mixture
+  and everyone else at the median, so the plan keeps money back for the
+  wars it may have to win. `bench_factor` marks down players who fill no
+  open role, and `role_tiers` gives a team's must-fill roles
+  `must_penalty` (set it on the scale of a war price, or the plan gives the
+  role up instead of saving for it) and its ignored roles nothing.
+- **Target board** (`valuation_model/target_board.py`). For one team just
+  before one lot: its needs, the war chest and free money, and every player
+  still to come with his chance of a contested sale and of a war, the median
+  and war prices, his tier (primary, backup, reserve, ignore) and his ceiling
+  if he came up next. Re-run it after each lot.
+
+```python
+from valuation_model.war_model import fit_war_model
+from valuation_model.target_board import target_board
+model = fit_war_model(past_frames, tag_table)        # {year: replay frame}
+board = target_board(frame, tag_table, "CSK", at_order=1, war_model=model,
+                     tiers={"must": ["wrist_spin", "wicketkeeper"]})
+```
+
+`lookahead_for_result` fits the war model on the run's training editions when
+`lookahead.war_model` is `fit` (the default). The player-quality features
+(`q1`, `q2`, from `predicted_mu`) are off by default: they need predictions
+from a model that did not train on the editions being fitted.
 
 ---
 
