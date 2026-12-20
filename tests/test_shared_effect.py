@@ -150,6 +150,62 @@ def test_default_quadrature_on_a_random_spread_of_lots():
     assert worst < 1e-3
 
 
+def test_fast_log_prob_gives_the_same_loss_and_gradient():
+    # fast_log_prob (the default) scores the quadrature nodes with
+    # torch.special.log_ndtr; the reference path with the hand-written
+    # log_ndtr. Same value and gradient to rounding.
+    mu, sigma, lo, up, w, lots = _batch(n_lots=8, rows_per_lot=6, seed=4)
+    tau = np.repeat(np.random.default_rng(4).uniform(0.1, 1.4, 8), 6)
+    grads = []
+    for fast in (True, False):
+        m, s, t = (T(x).requires_grad_(True) for x in (mu, sigma, tau))
+        out = SharedEffectIntervalLoss(fast_log_prob=fast)(
+            m, s, T(lo), T(up), tau=t, lot_index=torch.as_tensor(lots),
+            weight=T(w))
+        out["loss"].backward()
+        grads.append((out["loss"].item(), m.grad, s.grad, t.grad))
+    (l1, *g1), (l2, *g2) = grads
+    assert l1 == pytest.approx(l2, abs=1e-10)
+    for a, b in zip(g1, g2):
+        np.testing.assert_allclose(a.numpy(), b.numpy(), rtol=1e-8, atol=1e-10)
+
+
+def test_bracket_is_tight_for_a_lot_priced_far_from_m():
+    # Early in training m can sit several sigma from every row: the
+    # bracket must still hug the posterior, or the 32 nodes spread too
+    # thin and the value and its gradient drift.
+    rng = np.random.default_rng(11)
+    n = 3
+    mu = rng.normal(0.0, 4.0, n)
+    sg = rng.uniform(0.05, 3.0, n)
+    lo = np.exp(rng.normal(0.0, 1.0, n))
+    up = lo * np.exp(rng.uniform(0.02, 1.5, n))
+    for tau in (0.3, 0.75, 1.4):
+        s = T(sg).requires_grad_(True)
+        ll, *_ = SharedEffectIntervalLoss().lot_log_likelihood(
+            T(mu), s, T(np.full(n, tau)), torch.zeros(n, dtype=torch.long),
+            T(lo), T(up))
+        ll.sum().backward()
+        assert ll.item() == pytest.approx(
+            _brute_log_lik(mu, sg, lo, up, tau), abs=1e-4)
+        h = 1e-5
+        for j in range(n):
+            sp, sm = sg.copy(), sg.copy()
+            sp[j] += h
+            sm[j] -= h
+            fd = (_brute_log_lik(mu, sp, lo, up, tau)
+                  - _brute_log_lik(mu, sm, lo, up, tau)) / (2 * h)
+            assert s.grad[j].item() == pytest.approx(fd, rel=5e-3, abs=5e-3)
+
+
+def test_a_batch_of_one_row_keeps_its_row_dimension():
+    for crit in (IntervalCensoredLoss(), SharedEffectIntervalLoss()):
+        kw = ({"tau": T([0.5]), "lot_index": torch.tensor([0])}
+              if crit.needs_lots else {})
+        out = crit(T([1.0]), T([0.7]), T([1.5]), T([4.0]), **kw)
+        assert torch.isfinite(out["loss"])
+
+
 def test_mode_centred_gauss_hermite_fails_on_a_box_shaped_posterior():
     # Ten rows whose intervals are 6 sigma wide: the posterior of a is
     # flat between sharp edges, and curvature at the mode says nothing.
