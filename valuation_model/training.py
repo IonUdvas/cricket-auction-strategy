@@ -2,6 +2,7 @@ import numpy as np
 import torch
 
 from torch.utils.data import DataLoader
+from valuation_model.batching import batched_loader, row_batch_sampler
 
 
 def forward_and_loss(model, batch, criterion):
@@ -246,11 +247,8 @@ def predict(
 
     model.eval()
 
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-    )
+    loader = batched_loader(
+        dataset, row_batch_sampler(dataset, batch_size, shuffle=False))
 
     mus, sigmas, mu_effectives, taus = [], [], [], []
 

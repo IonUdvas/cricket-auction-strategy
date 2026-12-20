@@ -582,3 +582,36 @@ def test_seed_ensemble_carries_tau_and_uses_the_total_spread():
     tot = np.sqrt(out["predicted_sigma"] ** 2 + tau ** 2)
     np.testing.assert_allclose(out["predicted_band_high"],
                                np.exp(out["predicted_mu_effective"] + 3 * tot))
+
+
+@pytest.mark.parametrize("lot_mode", [True, False])
+def test_batched_loader_gives_the_same_batches_as_the_row_loader(lot_mode):
+    # One fancy-index call per batch instead of one __getitem__ per row:
+    # same rows, same order, same values and dtypes, same shuffle.
+    from input_creation_2.auction_dataset import IPLAuctionDataset
+    from input_creation_2.auction_dataset_utils import build_encoders
+    from torch.utils.data import DataLoader
+    from src.training import build_loader
+
+    frame = _toy_frame(n_lots=23)
+    ds = IPLAuctionDataset(frame, build_encoders(frame), weighting="uniform")
+    assert ds.supports_batched_index
+    cfg = {"model": {"shared_effect": lot_mode},
+           "training": {"lot_batching": "auto"}}
+    for shuffle, drop_last in ((True, True), (False, False)):
+        if lot_mode:
+            ref = DataLoader(ds, batch_sampler=LotBatchSampler(
+                ds.lot_id.numpy(), batch_size=20, shuffle=shuffle,
+                drop_last=drop_last))
+        else:
+            ref = DataLoader(ds, batch_size=20, shuffle=shuffle,
+                             drop_last=drop_last)
+        new = build_loader(ds, 20, shuffle, drop_last=drop_last, cfg=cfg)
+        torch.manual_seed(3); a = list(ref)
+        torch.manual_seed(3); b = list(new)
+        assert len(a) == len(b) == len(new)
+        for x, y in zip(a, b):
+            assert x.keys() == y.keys()
+            for k in x:
+                assert x[k].dtype == y[k].dtype, k
+                assert torch.equal(x[k], y[k]), k
