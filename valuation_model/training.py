@@ -4,6 +4,52 @@ import torch
 from torch.utils.data import DataLoader
 
 
+def forward_and_loss(model, batch, criterion):
+    """
+    One forward pass and its loss, for training and validation alike.
+
+    A criterion with needs_lots = True (SharedEffectIntervalLoss) gets
+    the lot ids and the model's tau, and the model is given the lot ids
+    so it averages tau per lot. The independent-rows loss gets exactly
+    the arguments it always did.
+    """
+
+    needs_lots = bool(getattr(criterion, "needs_lots", False))
+    lot_index = batch.get("lot_id") if needs_lots else None
+    if needs_lots and lot_index is None:
+        raise ValueError(
+            "the shared-effect loss needs a lot_id per row; build the "
+            "dataset with IPLAuctionDataset (which adds it) and batch it "
+            "with LotBatchSampler")
+
+    inputs = (
+        batch["player_features"],
+        batch["role_features"],
+        batch["team"],
+        batch["team_state"],
+        batch["auction_state"],
+    )
+    # Only the shared-effect path passes lot ids, so a model without a
+    # lot_index argument still trains under the independent loss.
+    output = (model(*inputs, lot_index=lot_index) if needs_lots
+              else model(*inputs))
+
+    kwargs = dict(
+        mu=output["mu_effective"],
+        sigma=output["sigma"],
+        lower_bid=batch["lower_bid"],
+        upper_bid=batch["upper_bid"],
+        observation_type=batch["observation_type"],
+        weight=batch["weight"],
+        open_upper=batch.get("open_upper"),
+    )
+    if needs_lots:
+        kwargs.update(tau=output["tau"], lot_index=lot_index)
+
+    return output, criterion(**kwargs)
+
+
+
 def train_one_epoch(
     model,
     loader,
@@ -50,28 +96,7 @@ def train_one_epoch(
         ########################################################
 
 
-        output = model(
-            batch["player_features"],
-            batch["role_features"],
-            batch["team"],
-            batch["team_state"],
-            batch["auction_state"],
-        )
-
-
-        ########################################################
-        # Loss
-        ########################################################
-
-        stats = criterion(
-            mu=output["mu_effective"],
-            sigma=output["sigma"],
-            lower_bid=batch["lower_bid"],
-            upper_bid=batch["upper_bid"],
-            observation_type=batch["observation_type"],
-            weight=batch["weight"],
-            open_upper=batch.get("open_upper"),
-        )
+        _, stats = forward_and_loss(model, batch, criterion)
 
         loss = stats["loss"]
 
@@ -163,27 +188,7 @@ def validate_one_epoch(
         # Forward
         ########################################################
 
-        output = model(
-            batch["player_features"],
-            batch["role_features"],
-            batch["team"],
-            batch["team_state"],
-            batch["auction_state"],
-        )
-
-        ########################################################
-        # Loss
-        ########################################################
-
-        stats = criterion(
-            mu=output["mu_effective"],
-            sigma=output["sigma"],
-            lower_bid=batch["lower_bid"],
-            upper_bid=batch["upper_bid"],
-            observation_type=batch["observation_type"],
-            weight=batch["weight"],
-            open_upper=batch.get("open_upper"),
-        )
+        _, stats = forward_and_loss(model, batch, criterion)
 
         ########################################################
         # Initialize metrics
@@ -230,7 +235,13 @@ def predict(
     Returns
     -------
     dict of np.ndarray, each length == len(dataset):
-        "mu", "sigma", "mu_effective"
+        "mu", "sigma", "mu_effective", "tau", "sigma_total"
+
+    tau is averaged over each lot's rows across the WHOLE dataset (by
+    dataset.lot_id when it has one), which is what the model does per
+    batch in training; batching here is by row order, so a lot may
+    straddle two batches and the per-batch average would be wrong.
+    Without the shared effect tau is zero and sigma_total == sigma.
     """
 
     model.eval()
@@ -241,7 +252,7 @@ def predict(
         shuffle=False,
     )
 
-    mus, sigmas, mu_effectives = [], [], []
+    mus, sigmas, mu_effectives, taus = [], [], [], []
 
     for batch in loader:
 
@@ -261,11 +272,29 @@ def predict(
         mus.append(output["mu"].squeeze(-1).cpu())
         sigmas.append(output["sigma"].squeeze(-1).cpu())
         mu_effectives.append(output["mu_effective"].squeeze(-1).cpu())
+        tau = output.get("tau")
+        if tau is None:
+            tau = torch.zeros_like(output["sigma"])
+        taus.append(tau.squeeze(-1).cpu())
+
+    sigma = torch.cat(sigmas).numpy()
+    tau = torch.cat(taus).numpy().astype(np.float64)
+
+    lot_id = getattr(dataset, "lot_id", None)
+    if lot_id is not None and len(tau):
+        lot_id = np.asarray(lot_id)
+        sums = np.bincount(lot_id, weights=tau)
+        counts = np.bincount(lot_id)
+        tau = (sums / np.maximum(counts, 1))[lot_id]
+    tau = tau.astype(sigma.dtype)
 
     return {
         "mu": torch.cat(mus).numpy(),
-        "sigma": torch.cat(sigmas).numpy(),
+        "sigma": sigma,
         "mu_effective": torch.cat(mu_effectives).numpy(),
+        "tau": tau,
+        "sigma_total": np.sqrt(sigma.astype(np.float64) ** 2
+                               + tau.astype(np.float64) ** 2).astype(sigma.dtype),
     }
 
 
@@ -305,6 +334,14 @@ def evaluate_predictions(
     mu_effective = preds["mu_effective"]
     sigma = preds["sigma"]
 
+    # One team's marginal value is LogNormal(m, tau^2 + sigma^2): the
+    # mean and the band below are about a single team's valuation, so
+    # they use the total spread. The median, exp(m), is the same under
+    # either model. Without the shared effect tau = 0 and nothing here
+    # changes.
+    tau = preds.get("tau", np.zeros_like(sigma))
+    sigma_total = preds.get("sigma_total", sigma)
+
     predicted_median_value = np.exp(mu_effective)
 
     # Clip the exponent, not the inputs: with a still-mispriced model
@@ -312,7 +349,7 @@ def evaluate_predictions(
     # be large enough that np.exp overflows to inf and warns. 700 is
     # comfortably past float64's ~709 overflow point, so this only
     # ever affects display of already-nonsensical predictions.
-    mean_log_value = np.clip(mu_effective + 0.5 * sigma ** 2, a_min=None, a_max=700.0)
+    mean_log_value = np.clip(mu_effective + 0.5 * sigma_total ** 2, a_min=None, a_max=700.0)
     predicted_mean_value = np.exp(mean_log_value)
 
     ########################################################
@@ -399,7 +436,20 @@ def evaluate_predictions(
 
     comparison["predicted_log_phi"] = mu_effective - preds["mu"]
     comparison["predicted_phi"] = np.exp(comparison["predicted_log_phi"])
+    # predicted_sigma stays the TEAM-level spread, so every existing
+    # reader (sigma_saturation, the auction simulation) keeps reading
+    # the number it always read. tau is the lot's shared spread and
+    # rho = tau^2 / (tau^2 + sigma^2) the share of a team's variance
+    # that every team on the lot has in common.
     comparison["predicted_sigma"] = sigma
+    comparison["predicted_tau"] = tau
+    comparison["predicted_sigma_total"] = sigma_total
+    total_var = np.asarray(sigma_total, dtype=np.float64) ** 2
+    comparison["predicted_rho"] = np.where(
+        total_var > 0,
+        np.asarray(tau, dtype=np.float64) ** 2 / np.maximum(total_var, 1e-300),
+        0.0,
+    )
     comparison["predicted_median_value"] = predicted_median_value
     comparison["predicted_mean_value"] = predicted_mean_value
 
@@ -414,8 +464,8 @@ def evaluate_predictions(
     # as predicted_mean_value above.
     ########################################################
 
-    band_low_log = np.clip(mu_effective - 3.0 * sigma, a_min=-700.0, a_max=700.0)
-    band_high_log = np.clip(mu_effective + 3.0 * sigma, a_min=-700.0, a_max=700.0)
+    band_low_log = np.clip(mu_effective - 3.0 * sigma_total, a_min=-700.0, a_max=700.0)
+    band_high_log = np.clip(mu_effective + 3.0 * sigma_total, a_min=-700.0, a_max=700.0)
 
     comparison["predicted_band_low"] = np.exp(band_low_log)
     comparison["predicted_band_high"] = np.exp(band_high_log)
@@ -480,6 +530,8 @@ def evaluate_predictions(
     intrinsic = getattr(model, "intrinsic", model)
     comparison.attrs["sigma_min"] = float(getattr(intrinsic, "sigma_min", 0.05))
     comparison.attrs["sigma_ceiling"] = float(getattr(intrinsic, "sigma_max", 1.5))
+    comparison.attrs["shared_effect"] = bool(getattr(model, "shared_effect", False))
+    comparison.attrs["tau_ceiling"] = float(getattr(model, "tau_max", 0.0))
     auction = getattr(model, "auction", None)
     if auction is not None:
         comparison.attrs["max_log_phi"] = float(

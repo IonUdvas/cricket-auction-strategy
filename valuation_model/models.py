@@ -224,6 +224,84 @@ class AuctionAdjustmentNetwork(nn.Module):
 
         return log_phi
 
+class SharedEffectNetwork(nn.Module):
+    """
+    The lot-level shared-effect scale tau_i: how far the whole market
+    may move for this player, the same for every team on the lot.
+
+        tau_i = tau_max * sigmoid(h_tau(x_i))
+
+    x_i is the player block, the role tags and the auction state: the
+    inputs that describe the PLAYER and the AUCTION, never the bidding
+    team (no team embedding, no team state). The player block can
+    still carry a team-specific column -- the home-venue Impact
+    features depend on the bidding team's grounds -- so ValuationModel
+    also averages tau over the rows of each lot when it is given lot
+    ids. Together these guarantee one tau per lot.
+
+    Bounded by a sigmoid for the reason sigma is (models.py,
+    IntrinsicValuationNetwork): a clamp has zero gradient outside its
+    range. The head starts with zero weights and its bias at
+    logit(tau_init / tau_max), so every lot begins at tau_init and the
+    network has to earn any departure from it.
+    """
+
+    def __init__(
+        self,
+        player_dim,
+        num_role_features,
+        auction_state_dim,
+        tau_max=1.5,
+        tau_init=0.5,
+        hidden_dims=(16,),
+        dropout=0.0,
+    ):
+        super().__init__()
+
+        if tau_max <= 0:
+            raise ValueError(
+                "SharedEffectNetwork needs tau_max > 0; build the model "
+                "with shared_effect=False (or tau_max=0) for the "
+                "independent-rows model")
+        if not 0.0 < tau_init < tau_max:
+            raise ValueError(
+                f"tau_init must lie strictly inside (0, tau_max={tau_max}), "
+                f"got {tau_init}")
+
+        self.tau_max = float(tau_max)
+
+        self.network, head_dim = build_mlp(
+            player_dim + num_role_features + auction_state_dim,
+            hidden_dims,
+            dropout=dropout,
+        )
+        self.head = nn.Linear(head_dim, 1)
+
+        frac = float(tau_init) / self.tau_max
+        nn.init.zeros_(self.head.weight)
+        nn.init.constant_(self.head.bias, math.log(frac / (1.0 - frac)))
+
+    def forward(self, player_features, role_features, auction_state):
+        x = torch.cat([player_features, role_features, auction_state], dim=1)
+        return self.tau_max * torch.sigmoid(self.head(self.network(x)))
+
+
+def lot_average(values, lot_index):
+    """
+    Replace each row's value by the mean over the rows of its lot.
+    values (N, 1) or (N,); lot_index (N,) integer ids in any order.
+    """
+
+    flat = values.reshape(-1)
+    _, inverse = torch.unique(lot_index.reshape(-1), return_inverse=True)
+    num_lots = int(inverse.max().item()) + 1 if inverse.numel() else 0
+    total = torch.zeros(num_lots, dtype=flat.dtype, device=flat.device)
+    total = total.index_add(0, inverse, flat)
+    count = torch.zeros(num_lots, dtype=flat.dtype, device=flat.device)
+    count = count.index_add(0, inverse, torch.ones_like(flat))
+    return (total / count.clamp(min=1.0))[inverse].reshape(values.shape)
+
+
 class ValuationModel(nn.Module):
 
     def __init__(
@@ -241,6 +319,10 @@ class ValuationModel(nn.Module):
         intrinsic_hidden_dims=(64, 32),
         auction_hidden_dims=(32,),
         dropout=0.0,
+        shared_effect=False,
+        tau_max=1.5,
+        tau_init=0.5,
+        tau_hidden_dims=(16,),
     ):
         super().__init__()
         self.intrinsic = IntrinsicValuationNetwork(
@@ -262,6 +344,28 @@ class ValuationModel(nn.Module):
             hidden_dims=auction_hidden_dims,
             dropout=dropout,
         )
+
+        ############################################################
+        # Shared lot effect (shared + team noise). Off, or with
+        # tau_max = 0, there is no tau head at all: tau is identically
+        # zero, the parameter set and state_dict are exactly the old
+        # model's (old checkpoints still load), and the loss reduces
+        # to the independent-rows likelihood.
+        ############################################################
+
+        self.shared_effect = bool(shared_effect) and float(tau_max) > 0.0
+        self.tau_max = float(tau_max) if self.shared_effect else 0.0
+
+        if self.shared_effect:
+            self.shared = SharedEffectNetwork(
+                player_dim=player_dim,
+                num_role_features=num_role_features,
+                auction_state_dim=auction_state_dim,
+                tau_max=tau_max,
+                tau_init=tau_init,
+                hidden_dims=tau_hidden_dims,
+                dropout=dropout,
+            )
 
     @classmethod
     def from_config(cls, config, dims):
@@ -297,6 +401,10 @@ class ValuationModel(nn.Module):
                 model_cfg.get("auction_hidden_dims", (32,))
             ),
             dropout=model_cfg.get("dropout", 0.0),
+            shared_effect=model_cfg.get("shared_effect", False),
+            tau_max=model_cfg.get("tau_max", 1.5),
+            tau_init=model_cfg.get("tau_init", 0.5),
+            tau_hidden_dims=tuple(model_cfg.get("tau_hidden_dims", (16,))),
         )
 
     def forward(
@@ -305,8 +413,17 @@ class ValuationModel(nn.Module):
         role_features,
         team,
         team_state,
-        auction_state
+        auction_state,
+        lot_index=None,
     ):
+        """
+        lot_index : (N,) integer lot ids, optional. When given, tau is
+            averaged over the rows of each lot in the batch, so a lot
+            gets one tau even if a player-block column varies by team.
+            Pass it whenever the batch holds whole lots (training with
+            LotBatchSampler); predict() averages over the full dataset
+            instead.
+        """
 
         assert torch.isfinite(player_features).all(), "player_features contains NaN/Inf"
         assert torch.isfinite(team_state).all(), "team_state contains NaN/Inf"
@@ -339,10 +456,25 @@ class ValuationModel(nn.Module):
 
         if not torch.isfinite(mu_effective).all():
             raise RuntimeError("mu_effective is NaN")
-    
+
+        if self.shared_effect:
+            tau = self.shared(player_features, role_features, auction_state)
+            if lot_index is not None:
+                tau = lot_average(tau, lot_index)
+            if not torch.isfinite(tau).all():
+                raise RuntimeError("tau is NaN")
+        else:
+            tau = torch.zeros_like(sigma)
+
         return {
             "mu": mu,
+            # sigma is the TEAM-level spread: how much teams disagree
+            # once the lot's market level is known.
             "sigma": sigma,
             "log_phi": log_phi,
-            "mu_effective": mu_effective
+            "mu_effective": mu_effective,
+            # tau is the PLAYER-level spread, shared by the lot.
+            "tau": tau,
+            # One team's marginal value: log v ~ N(m, tau^2 + sigma^2).
+            "sigma_total": torch.sqrt(sigma ** 2 + tau ** 2),
         }

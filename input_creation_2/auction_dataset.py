@@ -4,6 +4,8 @@ import torch
 
 from torch.utils.data import Dataset
 
+from valuation_model.batching import lot_ids
+
 
 def cap_weight_ratio(weights, max_ratio):
     """Clip weights to max_ratio x their minimum, then rescale to mean 1."""
@@ -395,6 +397,15 @@ class IPLAuctionDataset(Dataset):
         # Useful metadata
         ########################################################
 
+        ########################################################
+        # Lot id: one player in one auction. The shared-effect loss
+        # integrates one random effect over all of a lot's rows, and
+        # LotBatchSampler keeps those rows in one batch.
+        ########################################################
+
+        self.lot_id = torch.tensor(
+            lot_ids(self.training_df), dtype=torch.long)
+
         self.winner = torch.tensor(
 
             self.training_df["winner"]
@@ -461,4 +472,7 @@ class IPLAuctionDataset(Dataset):
 
             "winner":
                 self.winner[idx],
+
+            "lot_id":
+                self.lot_id[idx],
         }

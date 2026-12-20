@@ -38,6 +38,7 @@ from valuation_model.models import *
 from valuation_model.losses import *
 from valuation_model.training import *
 from valuation_model.scaling import fit_scalers
+from valuation_model.batching import LotBatchSampler
 from torch.utils.data import DataLoader
 
 # configs/ is code, not data: it is small, versioned, and belongs next to the
@@ -89,6 +90,79 @@ def _model_dims(frame, encoder_manager):
         "num_role_features": len(frame.attrs["role_columns"]),
         "num_teams": len(encoder_manager.get_encoder("team").classes_),
     }
+
+
+
+def shared_effect_on(cfg=None):
+    """model.shared_effect with a positive tau_max: the lot likelihood."""
+
+    model_cfg = (cfg or config).get("model", {}) or {}
+    return bool(model_cfg.get("shared_effect", False)) and float(
+        model_cfg.get("tau_max", 1.5)) > 0.0
+
+
+def lot_batching_on(cfg=None):
+    """
+    training.lot_batching: true / false, or "auto" (default) = on
+    exactly when the shared effect is. The shared-effect loss REQUIRES
+    whole lots in a batch, so "false" with the shared effect on raises.
+    Turning it on without the shared effect is the clean ablation: the
+    same batches, the independent-rows loss.
+    """
+
+    cfg = cfg or config
+    value = (cfg.get("training", {}) or {}).get("lot_batching", "auto")
+    if value in (None, "auto"):
+        return shared_effect_on(cfg)
+    value = bool(value)
+    if not value and shared_effect_on(cfg):
+        raise ValueError(
+            "model.shared_effect needs training.lot_batching (true or "
+            "auto): its loss integrates one effect over all of a lot's "
+            "rows, so a lot must not be split across batches")
+    return value
+
+
+def build_criterion(cfg=None):
+    """
+    The training loss the config asks for.
+
+    model.shared_effect false (or tau_max 0): IntervalCensoredLoss, the
+    independent-rows likelihood. True: SharedEffectIntervalLoss, the
+    lot likelihood with one shared effect per lot (training.quadrature
+    and training.quadrature_nodes pick the rule).
+    """
+
+    cfg = cfg or config
+    train_cfg = cfg.get("training", {}) or {}
+    open_right = train_cfg.get("open_right_censoring", False)
+
+    if shared_effect_on(cfg):
+        return SharedEffectIntervalLoss(
+            open_right=open_right,
+            num_nodes=int(train_cfg.get("quadrature_nodes", 20)),
+            quadrature=train_cfg.get("quadrature", "adaptive"),
+        )
+    return IntervalCensoredLoss(open_right=open_right)
+
+
+def build_loader(dataset, batch_size, shuffle, drop_last=False, cfg=None):
+    """
+    A DataLoader over `dataset`: whole lots per batch when lot batching
+    is on (LotBatchSampler), rows otherwise (the old behaviour).
+    """
+
+    if lot_batching_on(cfg):
+        sampler = LotBatchSampler(
+            dataset.lot_id.numpy(), batch_size=batch_size,
+            shuffle=shuffle, drop_last=drop_last,
+        )
+        return DataLoader(dataset, batch_sampler=sampler)
+
+    return DataLoader(
+        dataset, batch_size=batch_size, shuffle=shuffle,
+        drop_last=bool(drop_last) and len(dataset) >= batch_size,
+    )
 
 
 def build_optimizer(model, cfg=None):
@@ -373,7 +447,9 @@ def fill_unseen_team_embeddings(model, encoder_manager, teams):
     idx_seen = [i for i in range(len(classes)) if i not in idx_unseen]
     if not idx_unseen or not idx_seen:
         return []
-    weight = model.team_embedding.weight
+    # The embedding lives on the intrinsic tower of a ValuationModel;
+    # a bare module that carries one itself still works.
+    weight = getattr(model, "intrinsic", model).team_embedding.weight
     with _torch.no_grad():
         weight[idx_unseen] = weight[idx_seen].mean(dim=0, keepdim=True)
     return [classes[i] for i in idx_unseen]
@@ -639,10 +715,10 @@ def load_and_encode_data(full_training_df, scalers=None):
     # single-frame pipeline and the holdout pipeline trained at
     # different batch sizes and only one of them was the configured
     # one.
-    loader = DataLoader(
+    loader = build_loader(
         dataset,
         batch_size=config["training"].get("batch_size", 256),
-        shuffle=True
+        shuffle=True,
     )
 
     return encoder_manager, dataset, loader
@@ -725,8 +801,7 @@ def run_training_pipeline(
         if not torch.isfinite(p).all():
             print(name, "contains NaNs/Infs")
 
-    criterion = IntervalCensoredLoss(
-        open_right=config.get("training", {}).get("open_right_censoring", False))
+    criterion = build_criterion()
 
     optimizer = build_optimizer(model)
 
@@ -1200,7 +1275,13 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     drop_last = bool(train_cfg.get("drop_last", True)) and (
         len(train_dataset) >= batch_size)
 
-    train_loader = DataLoader(
+    ################################################################
+    # Whole lots per batch when the shared effect is on (or
+    # training.lot_batching asks for it): its loss integrates one
+    # effect over all of a lot's rows.
+    ################################################################
+
+    train_loader = build_loader(
         train_dataset,
         batch_size=batch_size,
         shuffle=True,
@@ -1215,14 +1296,17 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     train_kwargs = _train_kwargs()
     budget_steps = train_cfg.get("budget_steps")
     if budget_steps:
-        epochs = epochs_for_steps(budget_steps, len(train_dataset),
-                                  batch_size, drop_last)
+        # Steps per epoch read off the loader itself: with lot batching
+        # it is lots / lots_per_batch, not rows / batch_size.
+        spe = len(train_loader)
+        if spe == 0:
+            raise ValueError("no training rows")
+        epochs = max(1, int(round(float(budget_steps) / spe)))
         train_kwargs.update(epochs=epochs, patience=None, restore_best=False)
         print(f"budget: {int(budget_steps)} steps -> {epochs} epochs of "
-              f"{steps_per_epoch(len(train_dataset), batch_size, drop_last)} "
-              f"steps")
+              f"{spe} steps")
 
-    val_loader = DataLoader(
+    val_loader = build_loader(
         val_dataset,
         batch_size=config["training"]["batch_size"],
         shuffle=False,
@@ -1250,8 +1334,7 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         f"{n_params / max(n_informative, 1):.1f} params per informative row"
     )
 
-    criterion = IntervalCensoredLoss(
-        open_right=config.get("training", {}).get("open_right_censoring", False))
+    criterion = build_criterion()
 
     optimizer = build_optimizer(model)
 
