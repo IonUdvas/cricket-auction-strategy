@@ -129,7 +129,7 @@ pipelines/            code that BUILDS data. Holds no data.
   build_shot_attributes.py      shot-quality feeds -> ball_attributes.parquet
   identity/                     tools for curating cricinfo_resolution.csv
 input_creation_2/     replay engine, player features, identity resolution
-valuation_model/      the model, losses, scaling, training loop
+valuation_model/      the model, losses, scaling, training loop, lookahead
 src/                  training entry points, checks, multi-seed experiments
 tests/                pytest suite + standalone audit scripts
 ```
@@ -172,6 +172,50 @@ Switched on by `model.shared_effect: true` (off by default). Then:
 * `valuation_model/simulation.py` simulates the auction price with one shared
   draw per lot; `src.experiments.noise_decomposition` and `lot_nll` report the
   split and the joint held-out likelihood.
+
+---
+
+## Single-team lookahead: saving money for the roles still needed
+
+The valuation model says what a player is worth to a team; the lookahead says
+what the team should pay once it keeps money back for the roles it still has
+to fill. It matters most in a mini auction, where slots are few, purses small
+and a role's supply can run out. It is not part of training yet: it reads a
+trained run's predictions.
+
+For one team before lot *i* (the market is the environment; rivals do not
+react), the continuation value over the players still to come is a linear
+programme:
+
+```
+V(B, d, n, o, q) = max  sum_j x_j (v_j - alpha p_j) - sum_m lambda_m u_m - lambda_q s
+    s.t.  u_m + sum_j r_jm x_j >= d_m     role deficits          (rho_m)
+          s + sum_j x_j        >= q       minimum squad          (rho_q)
+          sum_j p_j x_j        <= B       purse                  (pi)
+          sum_j x_j <= n,  sum_j os_j x_j <= o,  0 <= x_j <= 1
+```
+
+`v_j` is the team's intrinsic value (`predicted_mu` with the total spread),
+`p_j` the price it would pay to beat every other eligible team (simulated with
+the shared lot effect), `lambda_m` the penalty for ending one player short in
+role *m*. The ceiling for lot *i* is the price at which buying him and passing
+leave the team equally well off; to first order
+`c_i = (v_i + Delta_i) / (alpha + pi)`, where `pi` is the price of the team's
+money and `Delta_i` the need relief. So a big purse with many open needs and a
+thin pool bids below a smaller purse whose squad is set.
+
+```python
+from valuation_model.lookahead_replay import lookahead_for_result, calibrate
+rows, table = lookahead_for_result(result, config)   # result: a holdout run
+```
+
+`table` compares, per edition, the price and buyer metrics of the lookahead
+ceilings against `exp(mu_effective)` and `exp(mu)` under the same market rule.
+`calibrate(frame, tag_table)` grid-searches the penalty scale and `alpha` on
+one edition (use the one before the edition you report). Settings live in the
+`lookahead` block of `configs/default.yaml`. The driver never reads a later
+lot's outcome, effective valuation or team state (`tests/test_lookahead.py`
+checks this).
 
 ---
 
