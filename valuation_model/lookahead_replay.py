@@ -106,6 +106,28 @@ def attach_team_state(preds, training_df, columns=STATE_COLUMNS):
     return out
 
 
+def attach_replay_state(preds, replay, columns=None):
+    """
+    Add the team-state columns a saved prediction frame lacks (overseas
+    bought, archetype needs) from a replay of the same edition's trail,
+    matched on (playerId, team). For prediction files written by a
+    finished run, where the dataset's training frame is gone. Money
+    columns stay as they are in `preds`.
+    """
+    columns = columns or STATE_COLUMNS
+    keep = [c for c in columns if c in replay.columns and c not in preds.columns]
+    key = ["playerId", "team"]
+    if "auction_year" in preds.columns and "auction_year" in replay.columns:
+        key = ["auction_year"] + key
+    right = replay[key + keep].drop_duplicates(key)
+    out = preds.merge(right, on=key, how="left", validate="many_to_one")
+    missing = out[keep].isna().any(axis=1).mean() if keep else 0.0
+    if missing > 0:
+        warnings.warn(f"{missing:.1%} of prediction rows found no replay row")
+    out.attrs = dict(preds.attrs)
+    return out
+
+
 def _flag(value):
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
@@ -331,8 +353,12 @@ class WarPricer:
                                mega=self.mega, use_quality=self.use_quality)
         return self.model.predict(feats)
 
-    def prices(self, i, lots, k):
-        """(planning price, median, war quantile, P(contested)) for `lots`."""
+    def prices(self, i, lots, k, deficit=None):
+        """
+        (planning price, median, war quantile, P(contested)) for `lots`.
+        deficit: team k's role deficits, if not the recorded ones (a
+        counterfactual replay where k bought differently).
+        """
         lots = np.asarray(lots, int)
         if len(lots) == 0:
             z = np.zeros(0)
@@ -343,7 +369,8 @@ class WarPricer:
                 mix["mult_sd"].to_numpy())
         median = self._quantile(0.5, *args)
         war = self._quantile(self.quantile, *args)
-        needed = (self.arrays.roles[lots] @ (self.arrays.deficit[i, k] > 0)) > 0
+        own = self.arrays.deficit[i, k] if deficit is None else np.asarray(deficit)
+        needed = (self.arrays.roles[lots] @ (own > 0)) > 0
         return np.where(needed, war, median), median, war, args[1]
 
 
