@@ -373,7 +373,9 @@ def fill_unseen_team_embeddings(model, encoder_manager, teams):
     idx_seen = [i for i in range(len(classes)) if i not in idx_unseen]
     if not idx_unseen or not idx_seen:
         return []
-    weight = model.team_embedding.weight
+    # The embedding lives on the intrinsic tower of a ValuationModel;
+    # a bare module that carries one itself still works.
+    weight = getattr(model, "intrinsic", model).team_embedding.weight
     with _torch.no_grad():
         weight[idx_unseen] = weight[idx_seen].mean(dim=0, keepdim=True)
     return [classes[i] for i in idx_unseen]
