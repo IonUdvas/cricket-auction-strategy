@@ -416,6 +416,11 @@ class IPLAuctionDataset(Dataset):
             dtype=torch.bool,
         )
 
+    # Every field is a tensor indexed by row, so dataset[list_of_rows]
+    # returns a whole batch in one call (valuation_model.batching.
+    # batched_loader); __getitem__ needs no change for that.
+    supports_batched_index = True
+
     def __len__(self):
 
         return len(self.training_df)

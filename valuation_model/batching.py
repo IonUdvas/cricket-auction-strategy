@@ -106,3 +106,35 @@ class LotBatchSampler(Sampler):
             for lot in chosen:
                 batch.extend(self.lots[lot])
             yield batch
+
+
+def batched_loader(dataset, batch_sampler):
+    """
+    A DataLoader that fetches each batch with ONE fancy-index call,
+    dataset[list_of_rows], instead of one __getitem__ per row followed
+    by default_collate stacking every field.
+
+    For a dataset whose fields are tensors indexed by row (the
+    auction dataset sets `supports_batched_index = True`) the batches
+    are identical, element for element and in the same order, to
+    DataLoader(dataset, batch_sampler=batch_sampler); the per-row
+    Python loop and the stack were most of a training step's time on
+    a CPU. Any other dataset gets the ordinary loader.
+    """
+
+    from torch.utils.data import DataLoader
+
+    if getattr(dataset, "supports_batched_index", False):
+        return DataLoader(dataset, sampler=batch_sampler, batch_size=None)
+    return DataLoader(dataset, batch_sampler=batch_sampler)
+
+
+def row_batch_sampler(dataset, batch_size, shuffle, drop_last=False):
+    """The batch sampler DataLoader(batch_size, shuffle, drop_last)
+    builds internally, so the row order is the same."""
+
+    from torch.utils.data import BatchSampler, RandomSampler, SequentialSampler
+
+    base = RandomSampler(dataset) if shuffle else SequentialSampler(dataset)
+    return BatchSampler(base, batch_size=int(batch_size),
+                        drop_last=bool(drop_last))

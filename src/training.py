@@ -38,7 +38,11 @@ from valuation_model.models import *
 from valuation_model.losses import *
 from valuation_model.training import *
 from valuation_model.scaling import fit_scalers
-from valuation_model.batching import LotBatchSampler
+from valuation_model.batching import (
+    LotBatchSampler,
+    batched_loader,
+    row_batch_sampler,
+)
 from torch.utils.data import DataLoader
 
 # configs/ is code, not data: it is small, versioned, and belongs next to the
@@ -157,12 +161,12 @@ def build_loader(dataset, batch_size, shuffle, drop_last=False, cfg=None):
             dataset.lot_id.numpy(), batch_size=batch_size,
             shuffle=shuffle, drop_last=drop_last,
         )
-        return DataLoader(dataset, batch_sampler=sampler)
+        return batched_loader(dataset, sampler)
 
-    return DataLoader(
-        dataset, batch_size=batch_size, shuffle=shuffle,
+    return batched_loader(dataset, row_batch_sampler(
+        dataset, batch_size, shuffle,
         drop_last=bool(drop_last) and len(dataset) >= batch_size,
-    )
+    ))
 
 
 def build_optimizer(model, cfg=None):
