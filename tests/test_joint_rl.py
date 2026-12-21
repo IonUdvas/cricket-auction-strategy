@@ -553,16 +553,62 @@ def test_simulate_fit_and_apply_on_an_edition():
 
 def test_delta_targets():
     from src.joint_training import delta_targets
-    frame = pd.DataFrame({"auction_year": 2024, "auction_order": [1, 2, 3, 4],
-                          "team": "A", "predicted_mu": [3.0, 3.0, 3.0, 3.0],
-                          "basePrice": [20.0, 20.0, 20.0, 20.0]})
-    rows = pd.DataFrame({"auction_year": 2024, "auction_order": [1, 2, 3],
-                         "team": "A", "c_rl": [40.0, 0.0, 2000.0]})
+    frame = pd.DataFrame({"auction_year": 2024, "auction_order": [1, 2, 3, 4, 5],
+                          "team": "A", "predicted_mu": [3.0, 1.0, 3.0, 3.0, 3.0],
+                          "predicted_log_phi": [0.0, 0.2, 0.0, 0.0, 0.5],
+                          "basePrice": [20.0, 20.0, 20.0, 20.0, 20.0]})
+    rows = pd.DataFrame({"auction_year": 2024, "auction_order": [1, 2, 3, 5],
+                         "team": "A", "c_rl": [40.0, 0.0, 2000.0, 10.0]})
     t = delta_targets(frame, rows, clip=1.5)
     assert t[0] == pytest.approx(math.log(40.0) - 3.0)
-    assert t[1] == pytest.approx(math.log(20.0) - 3.0)       # no bid -> base
+    # No bid, valuation e^1.2 already below base: left alone (one-sided).
+    assert t[1] == 0.0
     assert t[2] == pytest.approx(1.5)                        # clipped
     assert np.isnan(t[3])                                    # no lookahead row
+    # No bid, valuation e^3.5 above base 20: pulled down to it.
+    assert t[4] == pytest.approx(math.log(20.0) - 3.5)
+    # The first version's rule lifts the below-base row to base.
+    old = delta_targets(frame, rows, clip=1.5, no_bid_rule="base")
+    assert old[1] == pytest.approx(1.5)                      # log 20 - 1 = 2.0, clipped
+    with pytest.raises(ValueError):
+        delta_targets(frame, rows, clip=1.5, no_bid_rule="lift")
+
+
+def test_calibration_helpers():
+    from src.joint_training import (calibrate_penalties, calibration_edition,
+                                    calibration_score, scaled_params)
+    assert calibration_edition([2018, 2019, 2022, 2023, 2024], [2025]) == 2022
+    assert calibration_edition([2018, 2019, 2022, 2023, 2024], [2026]) == 2024
+    assert calibration_edition([2019, 2020], [2025]) == 2020    # no mega: latest
+    p = scaled_params(LookaheadParams(), 0.25, 2.0)
+    assert p.squad_penalty == pytest.approx(50.0) and p.money_weight == 2.0
+    assert np.allclose(np.asarray(p.role_penalty)[:-1], 25.0)
+
+    frame = _edition(n_lots=10, seed=7)
+    tags = _tag_table(10, seed=7)
+    look = run_lookahead(frame, tags, price_draws=16)
+    sc = calibration_score(look, frame)
+    sold = frame[frame["winner"]].drop_duplicates("auction_order")
+    assert sc["sold_lots"] == len(sold) and np.isfinite(sc["score"])
+    # A market that prices every lot exactly scores 0.
+    exact = look.copy()
+    price = frame.drop_duplicates("auction_order").set_index("auction_order")["auctionPrice"]
+    winner = frame[frame["winner"]].set_index("auction_order")["team"]
+    exact["ceiling"] = 0.0
+    exact["eligible"] = True
+    for o, pr in price.dropna().items():
+        exact.loc[(exact["auction_order"] == o) & (exact["team"] == winner[o]), "ceiling"] = pr * 2
+        other = [t for t in TEAMS if t != winner[o]][0]
+        exact.loc[(exact["auction_order"] == o) & (exact["team"] == other), "ceiling"] = pr
+    assert calibration_score(exact, frame)["score"] == pytest.approx(0.0, abs=1e-9)
+
+    table, best = calibrate_penalties(
+        frame, tags, LookaheadParams(),
+        {"calibrate_scales": [0.25, 1.0], "calibrate_money_weights": [1.0],
+         "calibrate_solver": "greedy", "price_draws": 16}, 18)
+    assert len(table) == 2 and set(table["penalty_scale"]) == {0.25, 1.0}
+    pick = table.loc[table["score"].idxmin()]
+    assert best.squad_penalty == pytest.approx(200.0 * pick["penalty_scale"])
 
 
 def test_tag_table_from_role12_columns():
@@ -602,10 +648,21 @@ def test_train_joint_runs_cycles_and_keeps_the_intrinsic_tower_frozen():
         cfg["joint"] = {"cycles": 2, "fine_tune_epochs": 1, "tol": 0.0,
                         "price_updates": 1, "price_refreshes": 2,
                         "price_draws": 16, "lookahead_solver": "greedy",
+                        "calibrate_scales": [0.25, 1.0],
+                        "calibrate_money_weights": [1.0],
                         "fqi": {"episodes": 6, "min_transitions": 5,
                                 "model": "hist", "n_estimators": 10}}
         T.config.clear(); T.config.update(cfg)
 
+        import src.joint_training as JT
+        calls = []
+        real_look = JT.lookahead_by_edition
+
+        def counting(*a, **kw):
+            calls.append(1)
+            return real_look(*a, **kw)
+
+        JT.lookahead_by_edition = counting
         seen = {}
         real = T.train_from_prepared
 
@@ -620,6 +677,7 @@ def test_train_joint_runs_cycles_and_keeps_the_intrinsic_tower_frozen():
             res = train_joint(prep, seed=0, verbose=False)
         finally:
             T.train_from_prepared = real
+            JT.lookahead_by_edition = real_look
     finally:
         T.config.clear(); T.config.update(original)
 
@@ -638,3 +696,10 @@ def test_train_joint_runs_cycles_and_keeps_the_intrinsic_tower_frozen():
     assert "uncontested_bias" in hist.columns
     c0 = res["joint_cycle0_predictions"]
     assert len(c0) == len(preds) and (c0["predicted_delta_rl"] == 0).all()
+    # Frozen inputs: the lookahead ran once (train + held-out), not per cycle.
+    assert len(calls) == 2
+    cal = res["joint_calibration"]
+    assert len(cal) == 2 and cal["edition"].nunique() == 1
+    assert hist.loc[0, "penalty_scale"] in (0.25, 1.0)
+    assert res["joint_params"]["squad_penalty"] == pytest.approx(
+        200.0 * hist.loc[0, "penalty_scale"])
