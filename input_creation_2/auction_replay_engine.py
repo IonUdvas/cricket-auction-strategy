@@ -180,14 +180,35 @@ class AuctionReplayEngine:
             Under "max_bid", also cap the row at this multiple of the
             price: upper = min(max bid, cap x price). None: no cap. For
             the ablation of how loose the winner's bound may be.
+
+            winner_upper="split" separates the two kinds of win:
+
+              contested    another team entered the ladder (or the
+                           winner matched a rival's bid by RTM), so the
+                           runner-up set the price. The winner's value
+                           is bounded by what it could pay and, since a
+                           war that stops at P rarely hides a value far
+                           above it, by 2P: [P, min(max bid, 2P)).
+              uncontested  nobody else bid (single bidder, floor
+                           acquisition). The price is the base price
+                           and says nothing about how far above it the
+                           winner would have gone, so the row is
+                           right-censored: it carries right_censored =
+                           True and the loss scores it as P(V >= P)
+                           when its open-right mode is on (it is turned
+                           on for "split", see src.training).
+
+            Every row also carries contested_lot (lot-level) and
+            right_censored, in the bid-summary block, which is metadata
+            and never a feature.
         """
         if winner_upper_cap is not None and not winner_upper_cap > 1:
             raise ValueError(
                 f"winner_upper_cap must be > 1 or None, got "
                 f"{winner_upper_cap!r}")
-        if winner_upper not in ("max_bid", "multiple"):
+        if winner_upper not in ("max_bid", "multiple", "split"):
             raise ValueError(
-                f"winner_upper must be 'max_bid' or 'multiple', got "
+                f"winner_upper must be 'max_bid', 'multiple' or 'split', got "
                 f"{winner_upper!r}"
             )
         if ineligible_never_bidders not in ("raise_bound", "base_price"):
@@ -784,6 +805,7 @@ class AuctionReplayEngine:
         self,
         winning_bid,
         team=None,
+        contested=False,
     ):
         """
         The upper bound of a right-censored row. With `team` and
@@ -808,13 +830,17 @@ class AuctionReplayEngine:
                 f"assertion carrying a huge NLL."
             )
 
-        if (team is not None
-                and getattr(self, "winner_upper", "multiple") == "max_bid"):
+        mode = getattr(self, "winner_upper", "multiple")
+        if team is not None and mode in ("max_bid", "split"):
             limit = self.max_bid(team)
             if pd.notna(limit) and pd.notna(winning_bid) and limit > winning_bid:
                 cap = getattr(self, "winner_upper_cap", None)
                 if cap is not None:
                     limit = min(limit, cap * winning_bid)
+                # A contested win: the runner-up set the price, and the
+                # winner's value is read as at most twice it.
+                if mode == "split" and contested:
+                    limit = min(limit, 2.0 * winning_bid)
                 return float(limit)
             self.diagnostics["winner_upper_fallback"].append(
                 (team, winning_bid, limit))
@@ -1040,8 +1066,18 @@ class AuctionReplayEngine:
             player, history
         )
 
+        # Contested: some team other than the winner entered the ladder.
+        # Under RTM the buyer never enters but the displaced top bidder
+        # did, so a matched sale is contested too. A single bidder, or a
+        # sale with no ladder at all, is not.
+        contested = any(
+            history[t]["entered"] for t in self.teams if t != winner
+        )
+        split = getattr(self, "winner_upper", None) == "split"
+
         for team in self.teams:
             info = history[team]
+            summary[team]["contested_lot"] = bool(contested)
 
             ####################################################
             # Never entered bidding
@@ -1054,10 +1090,13 @@ class AuctionReplayEngine:
                 if team == winner:
                     summary[team].update({
                         "lower": winning_bid,
-                        "upper": self._winner_upper_bound(winning_bid, team),
+                        "upper": self._winner_upper_bound(
+                            winning_bid, team, contested=contested),
                         "winner": True,
                         "observation_type": "right",
                     })
+                    if split:
+                        summary[team]["right_censored"] = not contested
                     continue
 
                 summary[team].update(
@@ -1075,10 +1114,13 @@ class AuctionReplayEngine:
                     "previous_bid": info["previous_bid"],
                     "last_bid": info["last_bid"],
                     "lower": winning_bid,
-                    "upper": self._winner_upper_bound(winning_bid, team),
+                    "upper": self._winner_upper_bound(
+                        winning_bid, team, contested=contested),
                     "winner": True,
                     "observation_type": "right",
                 })
+                if split:
+                    summary[team]["right_censored"] = not contested
 
                 continue
 
@@ -1388,6 +1430,31 @@ class AuctionReplayEngine:
 
             team_state = self.team_state[team].copy()
             interval = bid_summary[team].copy()
+
+            # Label metadata for the loss (bid-summary block, never a
+            # feature). Outside "split" every right row is open-ended
+            # in the loss's open-right mode, as before; under "split"
+            # only an uncontested win is (set in _summary_sold).
+            #
+            # Placed right after the four keys every summary starts
+            # with, so the frame's column order (the union over rows in
+            # order of first appearance, which every edition must agree
+            # on) does not depend on whether the first row's team bid.
+            meta = {
+                "contested_lot": bool(interval.pop("contested_lot", False)),
+                "right_censored": bool(interval.pop(
+                    "right_censored",
+                    getattr(self, "winner_upper", None) != "split"
+                    and interval.get("observation_type") == "right",
+                )),
+            }
+            if self.archetype_tags is not None:
+                for tag in ARCHETYPES:
+                    meta[f"role12_{tag}"] = float(tag in own_archetypes)
+            head = {k: interval.pop(k)
+                    for k in ("lower", "upper", "winner", "observation_type")
+                    if k in interval}
+            interval = {**head, **meta, **interval}
 
             if self.archetype_tags is not None:
                 team_state.update(team_archetype_features(team_state))

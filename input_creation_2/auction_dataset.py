@@ -4,6 +4,7 @@ import torch
 
 from torch.utils.data import Dataset
 
+from input_creation_2.archetypes import ARCHETYPES
 from valuation_model.batching import lot_ids
 
 
@@ -230,11 +231,43 @@ class IPLAuctionDataset(Dataset):
         )
 
         # Right-censored rows, for the loss's optional open_right mode
-        # (off by default; see valuation_model/losses.py).
-        self.open_upper = torch.tensor(
-            (self.training_df["observation_type"] == "right").to_numpy(),
-            dtype=torch.bool,
-        )
+        # (off by default; see valuation_model/losses.py). The replay
+        # engine writes right_censored: under winner_upper="split" only
+        # an uncontested win is open-ended; otherwise every right row
+        # is, which is what a frame without the column falls back to.
+        if "right_censored" in self.training_df.columns:
+            open_rows = (
+                self.training_df["right_censored"]
+                .fillna(False).astype(bool).to_numpy()
+            )
+        else:
+            open_rows = (
+                self.training_df["observation_type"] == "right"
+            ).to_numpy()
+        self.open_upper = torch.tensor(open_rows, dtype=torch.bool)
+
+        # The player's 12 squad-construction tags (ROLES in
+        # valuation_model.lookahead), for the role-coupled adjustment
+        # head. Zeros when the frame was built without the archetype
+        # table, which reduces that head to its role-free part.
+        self.role12_columns = [f"role12_{tag}" for tag in ARCHETYPES]
+        if all(c in self.training_df.columns for c in self.role12_columns):
+            role12 = (
+                self.training_df[self.role12_columns]
+                .fillna(0).to_numpy(dtype=np.float32)
+            )
+        else:
+            role12 = np.zeros(
+                (len(self.training_df), len(self.role12_columns)),
+                dtype=np.float32,
+            )
+        self.role12 = torch.tensor(role12, dtype=torch.float32)
+
+        # The lookahead's correction to the location, delta_RL, set by
+        # the joint training loop (src.joint_training) between cycles:
+        # mu_eff = mu + delta_rl + log phi. Zero until then.
+        self.delta_rl = torch.zeros(len(self.training_df),
+                                    dtype=torch.float32)
 
         ########################################################
         # Class-balanced sample weights
@@ -421,6 +454,19 @@ class IPLAuctionDataset(Dataset):
     # batched_loader); __getitem__ needs no change for that.
     supports_batched_index = True
 
+    def set_delta_rl(self, values):
+        """
+        Replace delta_RL, one value per row in frame order (array-like
+        or tensor). NaN and +-inf are read as 0, i.e. no correction.
+        """
+        values = np.asarray(values, dtype=np.float32).reshape(-1)
+        if len(values) != len(self.training_df):
+            raise ValueError(
+                f"delta_rl has {len(values)} values for "
+                f"{len(self.training_df)} rows")
+        values = np.where(np.isfinite(values), values, 0.0)
+        self.delta_rl = torch.tensor(values, dtype=torch.float32)
+
     def __len__(self):
 
         return len(self.training_df)
@@ -451,6 +497,12 @@ class IPLAuctionDataset(Dataset):
 
             "role_features":
                 self.role_features[idx],
+
+            "role12":
+                self.role12[idx],
+
+            "delta_rl":
+                self.delta_rl[idx],
 
             ####################################################
             # Targets
