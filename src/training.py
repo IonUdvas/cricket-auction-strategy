@@ -140,6 +140,11 @@ def build_criterion(cfg=None):
     cfg = cfg or config
     train_cfg = cfg.get("training", {}) or {}
     open_right = train_cfg.get("open_right_censoring", False)
+    # data.winner_upper "split" flags only uncontested wins as open
+    # (right_censored), so open-right scoring is what makes it differ
+    # from "max_bid": those rows are scored as P(V >= price).
+    if ((cfg.get("data", {}) or {}).get("winner_upper") == "split"):
+        open_right = True
 
     if shared_effect_on(cfg):
         return SharedEffectIntervalLoss(

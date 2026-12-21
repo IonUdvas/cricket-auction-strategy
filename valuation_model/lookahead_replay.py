@@ -106,6 +106,28 @@ def attach_team_state(preds, training_df, columns=STATE_COLUMNS):
     return out
 
 
+def attach_replay_state(preds, replay, columns=None):
+    """
+    Add the team-state columns a saved prediction frame lacks (overseas
+    bought, archetype needs) from a replay of the same edition's trail,
+    matched on (playerId, team). For prediction files written by a
+    finished run, where the dataset's training frame is gone. Money
+    columns stay as they are in `preds`.
+    """
+    columns = columns or STATE_COLUMNS
+    keep = [c for c in columns if c in replay.columns and c not in preds.columns]
+    key = ["playerId", "team"]
+    if "auction_year" in preds.columns and "auction_year" in replay.columns:
+        key = ["auction_year"] + key
+    right = replay[key + keep].drop_duplicates(key)
+    out = preds.merge(right, on=key, how="left", validate="many_to_one")
+    missing = out[keep].isna().any(axis=1).mean() if keep else 0.0
+    if missing > 0:
+        warnings.warn(f"{missing:.1%} of prediction rows found no replay row")
+    out.attrs = dict(preds.attrs)
+    return out
+
+
 def _flag(value):
     if isinstance(value, (bool, np.bool_)):
         return bool(value)
@@ -331,8 +353,12 @@ class WarPricer:
                                mega=self.mega, use_quality=self.use_quality)
         return self.model.predict(feats)
 
-    def prices(self, i, lots, k):
-        """(planning price, median, war quantile, P(contested)) for `lots`."""
+    def prices(self, i, lots, k, deficit=None):
+        """
+        (planning price, median, war quantile, P(contested)) for `lots`.
+        deficit: team k's role deficits, if not the recorded ones (a
+        counterfactual replay where k bought differently).
+        """
         lots = np.asarray(lots, int)
         if len(lots) == 0:
             z = np.zeros(0)
@@ -343,15 +369,91 @@ class WarPricer:
                 mix["mult_sd"].to_numpy())
         median = self._quantile(0.5, *args)
         war = self._quantile(self.quantile, *args)
-        needed = (self.arrays.roles[lots] @ (self.arrays.deficit[i, k] > 0)) > 0
+        own = self.arrays.deficit[i, k] if deficit is None else np.asarray(deficit)
+        needed = (self.arrays.roles[lots] @ (own > 0)) > 0
         return np.where(needed, war, median), median, war, args[1]
+
+
+def _second_largest(x):
+    """Row-wise second-largest of a 2-D array (-inf with < 2 columns)."""
+    if x.shape[1] < 2:
+        return np.full(x.shape[0], -np.inf)
+    return -np.partition(-x, 1, axis=1)[:, 1]
+
+
+def opening_prices(arr, i, lots, rival_shift=0.0):
+    """
+    p_hat^(0) for `lots`, judged at lot i: the base price or the
+    second-highest intrinsic median exp(mu) among the teams eligible
+    then, whichever is higher -- the price a lot clears at when every
+    team bids its value. Intrinsic, not mu_effective: the adjustment
+    moves with purchases made after lot i.
+    """
+    lots = np.asarray(lots, int)
+    if len(lots) == 0:
+        return np.zeros(0)
+    log_v = np.where(arr.eligible_now(i)[lots], arr.mu[lots] + rival_shift,
+                     -np.inf)
+    second = np.exp(_second_largest(log_v))
+    return np.maximum(arr.base[lots], np.nan_to_num(second, nan=0.0))
+
+
+def damped_prices(arr, i, value, per_team, prices, iterations=2, damping=0.5):
+    """
+    Clearing prices for the lots after i, by damped fixed-point updates
+    on the teams' own lookahead ceilings.
+
+    Starting from `prices` (one per lot after i), each update asks every
+    team eligible at lot i what it would pay for lot j if j came up next
+    -- its reservation price with the rest of the list priced at the
+    current p_hat, from its state at lot i -- and takes the
+    second-highest of those ceilings (the base price if fewer than two
+    teams would bid) as the price lot j clears at:
+
+        p_hat <- damping * p_hat + (1 - damping) * p_hat_new
+
+    `iterations` updates (2 in the spec). Ceilings use the greedy solver:
+    there are (lots x teams) of them per update.
+    """
+    future = np.arange(i + 1, len(arr.base))
+    p_hat = np.asarray(prices, float).copy()
+    if len(future) == 0 or iterations <= 0:
+        return p_hat
+    elig = arr.eligible_now(i)[future]
+    roles = arr.roles[future]
+    overseas = arr.overseas[future]
+    base = arr.base[future]
+    M, K = elig.shape
+    keep = ~np.eye(M, dtype=bool)
+    for _ in range(int(iterations)):
+        ceilings = np.zeros((M, K))
+        for k, team in enumerate(arr.teams):
+            if not elig[:, k].any():
+                continue
+            state = arr.team_state(i, k)
+            tp = replace(per_team[team], solver="greedy")
+            v_k = need_adjusted_value(value[future, k], roles, state.deficit,
+                                      tp.bench_factor)
+            for m in np.flatnonzero(elig[:, k]):
+                rest = keep[m]
+                pool = Pool(value=v_k[rest], price=p_hat[rest],
+                            roles=roles[rest], overseas=overseas[rest])
+                c = reservation_price(v_k[m], roles[m], overseas[m], base[m],
+                                      state, pool, tp)
+                ceilings[m, k] = c.ceiling
+        second = np.where(np.isfinite(_second_largest(ceilings)),
+                          _second_largest(ceilings), 0.0)
+        p_new = np.maximum(base, second)
+        p_hat = damping * p_hat + (1.0 - damping) * p_new
+    return p_hat
 
 
 def run_lookahead(frame, tag_table, params=None, targets=None,
                   min_squad_size=18, overseas_limit=8,
                   slot_reserve_price=None, price_draws=256, rival_shift=0.0,
                   seed=0, verbose=False, war_model=None, war_quantile=0.8,
-                  mega=False, role_tiers=None, values=None, teams=None):
+                  mega=False, role_tiers=None, values=None, teams=None,
+                  price_updates=0, price_damping=0.5, price_refreshes=8):
     """
     The lookahead ceiling of every eligible team on every lot of one
     edition. Returns one row per (lot, team):
@@ -383,6 +485,15 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
                  a replay without predictions
     teams        only compute these teams' ceilings (others are skipped,
                  but still count as rivals)
+    price_updates  damped fixed-point updates of the planning prices (the
+                 spec's 2; 0 = off). Every team plans with one clearing
+                 price per later lot, p_hat: it starts at opening_prices
+                 (base or second-highest intrinsic value) and is moved
+                 halfway (price_damping) toward the second-highest of
+                 the teams' own lookahead ceilings, price_updates times
+                 (damped_prices). Recomputed at price_refreshes evenly
+                 spaced lots from each team's state there, and used
+                 until the next. Not with war_model.
     """
     params = params or LookaheadParams()
     arr = EditionArrays(frame, tag_table, targets=targets,
@@ -399,6 +510,17 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
     else:
         raise KeyError(f"the frame needs {PREDICTION_COLUMNS} or pass values=")
 
+    damped = int(price_updates) > 0
+    if damped and war_model is not None:
+        raise ValueError("price_updates replaces the war model's planning "
+                         "prices; pass one or the other")
+    refresh_at = (set(np.unique(np.linspace(0, max(L - 1, 0),
+                                            max(int(price_refreshes), 1))
+                                .astype(int)))
+                  if damped else set())
+    p_hat = None
+    p_hat_from = 0
+
     pricer = (WarPricer(arr, war_model, war_quantile, mega)
               if war_model is not None else None)
     if pricer is None:
@@ -414,8 +536,16 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
     started = time.time()
     for i in range(L):
         future = np.arange(i + 1, L)
+        if damped and i in refresh_at:
+            p_hat = damped_prices(
+                arr, i, value, per_team,
+                opening_prices(arr, i, future, rival_shift),
+                iterations=int(price_updates), damping=float(price_damping))
+            p_hat_from = i + 1
         if pricer is None:
-            prices = price_to_beat(arr, i, future, draws_z, draws_a, rival_shift)
+            prices = (np.repeat(p_hat[i + 1 - p_hat_from:, None], K, axis=1)
+                      if damped else
+                      price_to_beat(arr, i, future, draws_z, draws_a, rival_shift))
             here = price_to_beat(arr, i, np.array([i]), draws_z, draws_a,
                                  rival_shift)[0]
         elig_i = arr.eligible_now(i)[i]
@@ -475,6 +605,7 @@ def run_lookahead(frame, tag_table, params=None, targets=None,
         k: (v.tolist() if isinstance(v, np.ndarray) else v)
         for k, v in vars(params).items()
     }
+    out.attrs["price_updates"] = int(price_updates)
     return out
 
 
@@ -656,9 +787,15 @@ def lookahead_for_result(result, config=None, archetype_df=None, params=None,
     run_kwargs.setdefault("rival_shift", look_cfg.get("rival_shift", 0.0))
     run_kwargs.setdefault("war_quantile", look_cfg.get("war_quantile", 0.8))
     run_kwargs.setdefault("role_tiers", look_cfg.get("role_tiers") or None)
+    run_kwargs.setdefault("price_updates", int(look_cfg.get("price_updates", 0) or 0))
+    run_kwargs.setdefault("price_damping", float(look_cfg.get("price_damping", 0.5)))
+    run_kwargs.setdefault("price_refreshes", int(look_cfg.get("price_refreshes", 8)))
 
     if war_model is None:
         war_model = look_cfg.get("war_model", "none")
+        # Damped price updates replace the war model's planning prices.
+        if run_kwargs["price_updates"] > 0:
+            war_model = "none"
     if isinstance(war_model, str):
         if war_model == "none":
             war_model = None

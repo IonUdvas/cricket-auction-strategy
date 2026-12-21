@@ -146,7 +146,11 @@ data:
   # English auction the runner-up sets the price, so a winner may have
   # valued the player far above it. "max_bid": the most the team could
   # have bid on that lot (purse less the min-squad reserve), a real and
-  # finite limit. "multiple": the old [P, 2P).
+  # finite limit. "multiple": the old [P, 2P). "split": a contested win
+  # (another team bid, or an RTM match) gets [P, min(max bid, 2P)); an
+  # uncontested one (single bidder, floor buy) is right-censored and
+  # scored as P(V >= P), which turns open-right scoring on for those
+  # rows only. The joint model (src.joint_training) uses "split".
   winner_upper: max_bid
   # Optional: also cap at this multiple of the price, upper =
   # min(max bid, cap x price). null = no cap. Ablate e.g. 2 / 5 / null.
@@ -410,6 +414,18 @@ model:
   # Every lot starts here (the head is zero-initialised).
   tau_init: 0.5
   tau_hidden_dims: [16]
+
+  ##################################################################
+  # Role-coupled adjustment head (Dec 2026). log phi becomes
+  #   1.5 tanh( g0(S, A) + <h(S, A), r_role> / max(1, sum r_role) )
+  # with r_role the player's 12 squad-construction tags: h says how
+  # much this team, in this state, wants each role right now. Off by
+  # default; the joint model (src.joint_training) turns it on. role_l2
+  # is the L2 on h's output layer.
+  ##################################################################
+  role_head: false
+  num_role_tags: 12
+  role_l2: 0.001
 ####################################################################
 # Single-team lookahead (valuation_model/lookahead.py). Not part of
 # training: it reads a trained run's predictions and answers "how much
@@ -469,3 +485,41 @@ lookahead:
   tol: 0.5
   max_newton: 8
   bisection_steps: 12
+  # Damped fixed-point updates of the planning prices
+  # (lookahead_replay.damped_prices): 0 = off. The joint loop uses 2.
+  price_updates: 0
+  price_damping: 0.5
+  price_refreshes: 8
+
+####################################################################
+# Alternating joint training (src/joint_training.py): cycle 0 trains
+# the network; each later cycle freezes the intrinsic tower, runs the
+# lookahead and a residual FQI policy over the training editions, sets
+# delta_RL = damped clip(log c_RL - mu) and fine-tunes log phi with it.
+# Run it with the role head and the split winner likelihood:
+#   model: {role_head: true}, data: {winner_upper: split}
+####################################################################
+joint:
+  cycles: 3
+  fine_tune_epochs: 12
+  # Fine-tune learning rate = lr_scale x training.learning_rate.
+  lr_scale: 0.3
+  # delta_new = damping * delta_prev + (1 - damping) * target.
+  damping: 0.5
+  clip: 1.5
+  # Stop when mean |delta_new - delta_prev| falls below this.
+  tol: 0.02
+  lookahead_solver: highs
+  price_updates: 2
+  price_refreshes: 8
+  price_draws: 128
+  fqi:
+    episodes: 300
+    iterations: 6
+    gamma: 1.0
+    clip_sigmas: 2.5
+    model: lightgbm
+    n_estimators: 200
+    learning_rate: 0.05
+    num_leaves: 15
+    min_child_samples: 20

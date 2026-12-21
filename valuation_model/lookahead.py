@@ -402,9 +402,11 @@ def _greedy_continuation(state, pool, params):
         relief += params.squad_penalty if q > 0 else 0.0
         return v[j] - alpha * p[j] + relief
 
-    order = np.argsort(
-        -np.array([gain(j) / max(p[j], 1.0) for j in range(len(v))]),
-        kind="stable")
+    # The opening ranking, vectorised (the same numbers gain(j) gives
+    # before anything is bought).
+    gains0 = (v - alpha * p + (lam[None, :] * np.minimum(r, d[None, :])).sum(axis=1)
+              + (params.squad_penalty if q > 0 else 0.0))
+    order = np.argsort(-(gains0 / np.maximum(p, 1.0)), kind="stable")
 
     x = np.zeros(len(v))
     total = 0.0

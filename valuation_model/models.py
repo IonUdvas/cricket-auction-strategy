@@ -159,6 +159,9 @@ class AuctionAdjustmentNetwork(nn.Module):
         max_log_phi=1.5,
         hidden_dims=(32,),
         dropout=0.0,
+        role_head=False,
+        num_role_tags=12,
+        role_l2=1e-3,
     ):
         super().__init__()
 
@@ -166,6 +169,26 @@ class AuctionAdjustmentNetwork(nn.Module):
             team_state_dim
             + auction_state_dim
         )
+
+        ############################################################
+        # Role-coupled head (optional). The scalar correction becomes
+        #
+        #   log phi = max_log_phi * tanh( g0(S, A)
+        #             + <h(S, A), r_role> / max(1, sum_m r_role_m) )
+        #
+        # where r_role is the player's 12-tag squad-construction
+        # vector (ROLES in valuation_model.lookahead) and S, A the
+        # team and auction state. h(S, A) is how much this team, in
+        # this position, wants each role right now; the inner product
+        # picks out the roles this player fills, averaged so a
+        # four-tag player is not adjusted four times over. One head
+        # of width 1 + 12 produces g0 and h; it is zero-initialised
+        # like the scalar head, so phi starts at 1. regularization()
+        # is the L2 on h's output layer.
+        ############################################################
+        self.role_head = bool(role_head)
+        self.num_role_tags = int(num_role_tags) if self.role_head else 0
+        self.role_l2 = float(role_l2)
 
         # 16 inputs, of which several are near-duplicates
         # (players_bought vs remaining_slots; auction_order vs
@@ -178,7 +201,7 @@ class AuctionAdjustmentNetwork(nn.Module):
             dropout=dropout,
         )
 
-        self.head = nn.Linear(head_dim, 1)
+        self.head = nn.Linear(head_dim, 1 + self.num_role_tags)
 
         ############################################################
         # log_phi is a *correction* to an intrinsic valuation, not a
@@ -210,7 +233,8 @@ class AuctionAdjustmentNetwork(nn.Module):
     def forward(
         self,
         team_state,
-        auction_state
+        auction_state,
+        role_tags=None,
     ):
 
         x = torch.cat(
@@ -218,11 +242,30 @@ class AuctionAdjustmentNetwork(nn.Module):
             dim=1
         )
 
-        log_phi = self.max_log_phi * torch.tanh(
-            self.head(self.network(x))
-        )
+        out = self.head(self.network(x))
 
-        return log_phi
+        if not self.role_head:
+            return self.max_log_phi * torch.tanh(out)
+
+        g0 = out[:, :1]
+        h = out[:, 1:]
+        if role_tags is None:
+            # No tags supplied: the role-free part alone.
+            coupling = torch.zeros_like(g0)
+        else:
+            r = role_tags.to(h.dtype).reshape(h.shape)
+            coupling = (h * r).sum(dim=1, keepdim=True) / torch.clamp(
+                r.sum(dim=1, keepdim=True), min=1.0)
+
+        return self.max_log_phi * torch.tanh(g0 + coupling)
+
+    def regularization(self):
+        """role_l2 x squared norm of h's output layer (0 without the role head)."""
+        if not self.role_head or self.role_l2 <= 0:
+            return self.head.weight.new_zeros(())
+        return self.role_l2 * (
+            self.head.weight[1:].pow(2).sum() + self.head.bias[1:].pow(2).sum()
+        )
 
 class SharedEffectNetwork(nn.Module):
     """
@@ -323,6 +366,9 @@ class ValuationModel(nn.Module):
         tau_max=1.5,
         tau_init=0.5,
         tau_hidden_dims=(16,),
+        role_head=False,
+        num_role_tags=12,
+        role_l2=1e-3,
     ):
         super().__init__()
         self.intrinsic = IntrinsicValuationNetwork(
@@ -343,6 +389,9 @@ class ValuationModel(nn.Module):
             max_log_phi=max_log_phi,
             hidden_dims=auction_hidden_dims,
             dropout=dropout,
+            role_head=role_head,
+            num_role_tags=num_role_tags,
+            role_l2=role_l2,
         )
 
         ############################################################
@@ -405,7 +454,27 @@ class ValuationModel(nn.Module):
             tau_max=model_cfg.get("tau_max", 1.5),
             tau_init=model_cfg.get("tau_init", 0.5),
             tau_hidden_dims=tuple(model_cfg.get("tau_hidden_dims", (16,))),
+            role_head=model_cfg.get("role_head", False),
+            num_role_tags=model_cfg.get("num_role_tags", 12),
+            role_l2=model_cfg.get("role_l2", 1e-3),
         )
+
+    # forward_and_loss and predict pass role_tags and delta_rl only to a
+    # model that declares it takes them.
+    accepts_role_inputs = True
+
+    def regularization(self):
+        """Penalty added to the training loss (the role head's L2)."""
+        return self.auction.regularization()
+
+    def forward_intrinsic(self, player_features, role_features, team):
+        """
+        (mu, sigma) of the intrinsic tower alone: the player's value to
+        this team before any auction-state correction, delta_RL or
+        log phi. The joint training loop freezes this between cycles
+        and reads the lookahead's targets against it.
+        """
+        return self.intrinsic(player_features, role_features, team)
 
     def forward(
         self,
@@ -415,8 +484,16 @@ class ValuationModel(nn.Module):
         team_state,
         auction_state,
         lot_index=None,
+        role_tags=None,
+        delta_rl=None,
     ):
         """
+        role_tags : (N, 12) squad-construction tags, optional. Used by
+            the role-coupled adjustment head (model.role_head); ignored
+            otherwise.
+        delta_rl : (N,) lookahead correction to the location, optional
+            (zero when absent): mu_eff = mu + delta_rl + log phi. Set
+            by the joint training loop, never learned by this model.
         lot_index : (N,) integer lot ids, optional. When given, tau is
             averaged over the rows of each lot in the batch, so a lot
             gets one tau even if a player-block column varies by team.
@@ -440,7 +517,8 @@ class ValuationModel(nn.Module):
     
         log_phi = self.auction(
             team_state,
-            auction_state
+            auction_state,
+            role_tags=role_tags,
         )
     
         if not torch.isfinite(mu).all():
@@ -453,6 +531,11 @@ class ValuationModel(nn.Module):
             raise RuntimeError("sigma is NaN")
 
         mu_effective = mu + log_phi
+        if delta_rl is not None:
+            delta = delta_rl.to(mu.dtype).reshape(mu.shape)
+            if not torch.isfinite(delta).all():
+                raise RuntimeError("delta_rl is NaN")
+            mu_effective = mu_effective + delta
 
         if not torch.isfinite(mu_effective).all():
             raise RuntimeError("mu_effective is NaN")
@@ -472,6 +555,8 @@ class ValuationModel(nn.Module):
             # once the lot's market level is known.
             "sigma": sigma,
             "log_phi": log_phi,
+            "delta_rl": (delta if delta_rl is not None
+                         else torch.zeros_like(mu)),
             "mu_effective": mu_effective,
             # tau is the PLAYER-level spread, shared by the lot.
             "tau": tau,

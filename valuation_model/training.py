@@ -32,8 +32,9 @@ def forward_and_loss(model, batch, criterion):
     )
     # Only the shared-effect path passes lot ids, so a model without a
     # lot_index argument still trains under the independent loss.
-    output = (model(*inputs, lot_index=lot_index) if needs_lots
-              else model(*inputs))
+    extra = {"lot_index": lot_index} if needs_lots else {}
+    extra.update(role_inputs(model, batch))
+    output = model(*inputs, **extra)
 
     kwargs = dict(
         mu=output["mu_effective"],
@@ -47,7 +48,36 @@ def forward_and_loss(model, batch, criterion):
     if needs_lots:
         kwargs.update(tau=output["tau"], lot_index=lot_index)
 
-    return output, criterion(**kwargs)
+    stats = criterion(**kwargs)
+    # The role head's L2 joins the optimisation target only; the
+    # likelihood statistics stay comparable with models without it.
+    regularization = getattr(model, "regularization", None)
+    penalty = regularization() if callable(regularization) else None
+    # A model without the role head returns a constant zero: leave its
+    # statistics exactly as they were.
+    if penalty is not None and torch.is_tensor(penalty) and penalty.requires_grad:
+        if isinstance(stats, dict):
+            stats = dict(stats)
+            stats["loss"] = stats["loss"] + penalty
+            stats["regularization"] = penalty.detach()
+        else:
+            stats = stats + penalty
+    return output, stats
+
+
+def role_inputs(model, batch):
+    """
+    The role tags and delta_RL of a batch, as keyword arguments, for a
+    model that declares accepts_role_inputs; nothing for any other.
+    """
+    if not getattr(model, "accepts_role_inputs", False):
+        return {}
+    out = {}
+    if batch.get("role12") is not None:
+        out["role_tags"] = batch["role12"]
+    if batch.get("delta_rl") is not None:
+        out["delta_rl"] = batch["delta_rl"]
+    return out
 
 
 
@@ -251,6 +281,7 @@ def predict(
         dataset, row_batch_sampler(dataset, batch_size, shuffle=False))
 
     mus, sigmas, mu_effectives, taus = [], [], [], []
+    log_phis, deltas = [], []
 
     for batch in loader:
 
@@ -265,11 +296,20 @@ def predict(
             batch["team"],
             batch["team_state"],
             batch["auction_state"],
+            **role_inputs(model, batch),
         )
 
         mus.append(output["mu"].squeeze(-1).cpu())
         sigmas.append(output["sigma"].squeeze(-1).cpu())
         mu_effectives.append(output["mu_effective"].squeeze(-1).cpu())
+        delta = output.get("delta_rl")
+        if delta is None:
+            delta = torch.zeros_like(output["mu"])
+        deltas.append(delta.squeeze(-1).cpu())
+        log_phi = output.get("log_phi")
+        if log_phi is None:
+            log_phi = output["mu_effective"] - output["mu"] - delta
+        log_phis.append(log_phi.squeeze(-1).cpu())
         tau = output.get("tau")
         if tau is None:
             tau = torch.zeros_like(output["sigma"])
@@ -290,6 +330,8 @@ def predict(
         "mu": torch.cat(mus).numpy(),
         "sigma": sigma,
         "mu_effective": torch.cat(mu_effectives).numpy(),
+        "log_phi": torch.cat(log_phis).numpy(),
+        "delta_rl": torch.cat(deltas).numpy(),
         "tau": tau,
         "sigma_total": np.sqrt(sigma.astype(np.float64) ** 2
                                + tau.astype(np.float64) ** 2).astype(sigma.dtype),
@@ -379,6 +421,11 @@ def evaluate_predictions(
             "playsForTeam",
             "auctionStatus",
             "observation_type",
+            # Winner-likelihood labels (data.winner_upper "split"):
+            # whether another team bid, and whether the row was scored
+            # as open-ended.
+            "contested_lot",
+            "right_censored",
 
             "auction_year",
 
@@ -432,8 +479,13 @@ def evaluate_predictions(
     # multiplicative form: phi > 1 means bidding above intrinsic value.
     ########################################################
 
-    comparison["predicted_log_phi"] = mu_effective - preds["mu"]
+    delta_rl = preds.get("delta_rl", np.zeros_like(preds["mu"]))
+    comparison["predicted_log_phi"] = preds.get(
+        "log_phi", mu_effective - preds["mu"] - delta_rl)
     comparison["predicted_phi"] = np.exp(comparison["predicted_log_phi"])
+    # The lookahead's correction (src.joint_training); 0 elsewhere, so
+    # mu_effective = mu + delta_rl + log_phi holds on every frame.
+    comparison["predicted_delta_rl"] = delta_rl
     # predicted_sigma stays the TEAM-level spread, so every existing
     # reader (sigma_saturation, the auction simulation) keeps reading
     # the number it always read. tau is the lot's shared spread and
