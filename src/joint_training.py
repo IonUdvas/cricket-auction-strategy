@@ -20,18 +20,33 @@ Cycle 0
     role-coupled adjustment head (model.role_head) and the split winner
     likelihood (data.winner_upper: split).
 
+Calibration (joint.calibrate)
+    With the cycle-0 network, choose a common scale on the lookahead's
+    role / squad / must penalties and its money_weight on the latest
+    training edition of the report edition's kind, by how well the
+    teams' ceilings, read as a market, reproduce that edition's prices
+    (calibration_score). The 21 Dec run showed why: at 100 L per role
+    and 200 L per slot, 64-83% of the ceilings sat more than e^1.5 above
+    the network's value next to 20-30 L base prices.
+
 Cycles 1..cycles
-    1. Freeze the intrinsic tower (forward_intrinsic: mu and sigma).
+    1. Freeze the intrinsic tower (forward_intrinsic: mu and sigma), and
+       the shared effect's tau head (joint.freeze_tau).
     2. Predict every training row; run the lookahead on each training
        edition in season money (damped price updates, joint.price_updates).
+       Its inputs are frozen, so it runs once and is reused
+       (joint.recompute_lookahead to run it every cycle).
     3. Simulate joint.fqi.episodes auctions on the training editions and
        fit the residual policy (FQI); apply it to every lookahead row to
        get c_RL.
     4. delta_new = damping * delta_prev + (1 - damping) *
-                   clip(log max(c_RL, 1) - mu, -clip, clip),
-       with log(max(base, 1)) - mu in place of log c_RL where the team
-       would not bid (the policy's skip, or a ceiling below the base
-       price).
+                   clip(log max(c_RL, 1) - mu, -clip, clip)
+       where the team would bid. Where it would not (the policy's skip,
+       or a ceiling below the base price) the target is one-sided,
+       min(0, log(max(base, 1)) - mu - log phi): a valuation above the
+       base price is pulled down to it, one below is left alone
+       (joint.no_bid_rule; "base" is the first version, which lifted
+       every such row to the base price).
     5. Fine-tune from the current weights for joint.fine_tune_epochs
        epochs at joint.lr_scale x the base learning rate, with delta_RL
        in mu_eff (only log phi and tau can move).
@@ -78,6 +93,24 @@ JOINT_DEFAULTS = {
     "price_updates": 2,
     "price_refreshes": 8,
     "price_draws": 128,
+    # Where the team would not bid: "one_sided" pulls a valuation above
+    # the base price down to it and leaves one below it alone; "base"
+    # sets every such row to the base price (the first version's rule,
+    # which lifted 69-92% of rows in the 21 Dec run).
+    "no_bid_rule": "one_sided",
+    # Choose a common scale on the role / squad / must penalties and
+    # money_weight on the latest training edition of the report
+    # edition's kind (mega or mini), by how well the teams' ceilings
+    # reproduce that edition's prices (calibration_score).
+    "calibrate": True,
+    "calibrate_scales": [0.1, 0.25, 0.5, 1.0],
+    "calibrate_money_weights": [0.5, 1.0, 2.0],
+    "calibrate_solver": "greedy",
+    # mu, sigma (and tau, with freeze_tau) are frozen after cycle 0, so
+    # the lookahead, which reads only those and the pre-lot state, is
+    # the same every cycle: run it once unless asked.
+    "freeze_tau": True,
+    "recompute_lookahead": False,
     "fqi": {},
 }
 
@@ -158,13 +191,20 @@ def policy_rows(frame, lookahead, tag_table, policy, min_squad_size):
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
 
-def delta_targets(frame, rows, clip):
+def delta_targets(frame, rows, clip, no_bid_rule="one_sided"):
     """
     The per-row target clip(log max(c_RL, 1) - mu, -clip, clip), aligned
-    with `frame` (NaN where the frame row has no lookahead row). A row
-    where the team would not bid (c_RL below the base price) targets
-    log(max(base, 1)) - mu instead.
+    with `frame` (NaN where the frame row has no lookahead row).
+
+    A row where the team would not bid (c_RL below the base price) says
+    only that its valuation is below the base price. "one_sided": the
+    target is min(0, log(max(base, 1)) - (mu + log phi)) -- a valuation
+    already below base is left alone, one above it is pulled down to it.
+    "base": log(max(base, 1)) - mu, which LIFTS every row the network
+    already puts below base (the first version; kept as an ablation).
     """
+    if no_bid_rule not in ("one_sided", "base"):
+        raise ValueError(f"no_bid_rule must be 'one_sided' or 'base', got {no_bid_rule!r}")
     keyed = frame[KEYS].copy()
     keyed["_row"] = np.arange(len(frame))
     m = keyed.merge(rows[KEYS + ["c_rl"]], on=KEYS, how="left")
@@ -172,11 +212,118 @@ def delta_targets(frame, rows, clip):
     c_rl = m["c_rl"].to_numpy(float)
     mu = frame["predicted_mu"].to_numpy(float)
     base = pd.to_numeric(frame["basePrice"], errors="coerce").to_numpy(float)
+    log_base = np.log(np.maximum(base, 1.0))
     bids = np.isfinite(c_rl) & (c_rl >= base - 1e-9) & (c_rl > 0)
-    target = np.where(bids, np.log(np.maximum(c_rl, 1.0)),
-                      np.log(np.maximum(base, 1.0))) - mu
+    if no_bid_rule == "one_sided":
+        log_phi = (frame["predicted_log_phi"].to_numpy(float)
+                   if "predicted_log_phi" in frame else np.zeros(len(frame)))
+        no_bid = np.minimum(0.0, log_base - mu - log_phi)
+    else:
+        no_bid = log_base - mu
+    target = np.where(bids, np.log(np.maximum(c_rl, 1.0)) - mu, no_bid)
     target = np.clip(target, -float(clip), float(clip))
     return np.where(np.isfinite(c_rl), target, np.nan)
+
+
+def calibration_score(lookahead_out, frame):
+    """
+    How well one edition's lookahead ceilings reproduce its prices, read
+    as a market (each lot sells at the higher of base and the
+    second-highest ceiling): the mean |log(predicted / actual)| over
+    sold lots, a lot nobody would bid on counting as sold at base. Also
+    the share of sold lots predicted at base against the actual share,
+    and the buyer's rank.
+    """
+    from valuation_model.lookahead_replay import _actuals, market_from_ceilings
+
+    bids = lookahead_out[["auction_order", "team", "ceiling", "eligible"]].copy()
+    base = (frame.drop_duplicates("auction_order")[["auction_order", "basePrice"]]
+                 .assign(basePrice=lambda d: pd.to_numeric(d["basePrice"],
+                                                           errors="coerce")))
+    bids = bids.merge(base, on="auction_order", how="left")
+    bids["ceiling"] = np.where(bids["eligible"].fillna(False).astype(bool),
+                               bids["ceiling"], 0.0)
+    market = market_from_ceilings(bids, "ceiling")
+    m = market.merge(_actuals(frame), on="auction_order", how="inner")
+    sold = m[m["sold"].astype(bool) & m["auctionPrice"].notna()]
+    if not len(sold):
+        return {"score": np.nan, "sold_lots": 0}
+    pred = sold["pred_price"].fillna(sold["basePrice"]).to_numpy(float)
+    actual = sold["auctionPrice"].to_numpy(float)
+    b = sold["basePrice"].to_numpy(float)
+    err = np.log(np.maximum(pred, 1e-6) / np.maximum(actual, 1e-6))
+    ranks = [r["ranking"].index(r["buyer"]) + 1 for _, r in sold.iterrows()
+             if isinstance(r["ranking"], list) and r["buyer"] in r["ranking"]]
+    return {
+        # The mean, not the median: most mini-auction lots sell at base,
+        # and a median is 0 for any setting that prices nearly every lot
+        # at base, however badly it misses the wars.
+        "score": float(np.mean(np.abs(err))),
+        "median_abs_log_err": float(np.median(np.abs(err))),
+        "mean_log_bias": float(np.mean(err)),
+        "pred_share_at_base": float(np.mean(np.isclose(pred, b))),
+        "actual_share_at_base": float(np.mean(np.isclose(actual, b))),
+        "buyer_top3": float(np.mean(np.asarray(ranks) <= 3)) if ranks else np.nan,
+        "sold_lots": int(len(sold)),
+    }
+
+
+def scaled_params(params, scale, money_weight):
+    """params with every penalty times `scale` and money_weight replaced."""
+    from dataclasses import replace
+    return replace(params,
+                   role_penalty=np.asarray(params.role_penalty, float) * float(scale),
+                   squad_penalty=float(params.squad_penalty) * float(scale),
+                   must_penalty=float(params.must_penalty) * float(scale),
+                   money_weight=float(money_weight))
+
+
+def calibration_edition(train_years, report_years):
+    """The latest training edition of the first report edition's kind."""
+    from src.training import MEGA_AUCTION_SEASONS
+
+    train_years = sorted(int(y) for y in train_years)
+    if not train_years:
+        return None
+    kind = int(min(report_years)) in MEGA_AUCTION_SEASONS
+    same = [y for y in train_years if (y in MEGA_AUCTION_SEASONS) == kind]
+    return (same or train_years)[-1]
+
+
+def calibrate_penalties(frame, tag_table, params, settings, min_squad_size,
+                        verbose=False):
+    """
+    Grid over calibrate_scales x calibrate_money_weights on one edition
+    (run_lookahead with calibrate_solver, no damping). Returns (table,
+    best params); the best minimises calibration_score's score.
+    """
+    from dataclasses import replace
+    from src.training import MEGA_AUCTION_SEASONS
+
+    year = int(frame["auction_year"].iloc[0])
+    rows, best, best_score = [], params, np.inf
+    for scale in settings["calibrate_scales"]:
+        for alpha in settings["calibrate_money_weights"]:
+            p = replace(scaled_params(params, scale, alpha),
+                        solver=str(settings.get("calibrate_solver") or params.solver))
+            t0 = time.time()
+            out = run_lookahead(frame, tag_table, params=p,
+                                min_squad_size=min_squad_size,
+                                price_draws=int(settings["price_draws"]),
+                                mega=year in MEGA_AUCTION_SEASONS)
+            sc = calibration_score(out, frame)
+            sc.update(edition=year, penalty_scale=float(scale),
+                      money_weight=float(alpha), seconds=round(time.time() - t0, 1))
+            rows.append(sc)
+            if np.isfinite(sc["score"]) and sc["score"] < best_score:
+                best_score = sc["score"]
+                best = scaled_params(params, scale, alpha)
+            if verbose:
+                print(f"    calibrate {year}: scale {scale} alpha {alpha}: "
+                      f"score {sc['score']:.3f} (at base {sc.get('pred_share_at_base', np.nan):.2f} "
+                      f"vs {sc.get('actual_share_at_base', np.nan):.2f}) in {sc['seconds']}s",
+                      flush=True)
+    return pd.DataFrame(rows), best
 
 
 def cycle_metrics(preds, cycle, change=np.nan, extra=None):
@@ -222,6 +369,8 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
         joint_fine_tune_history  train()'s history of each cycle's fine-tune
         joint_cycle0_predictions held-out predictions after cycle 0 (role
                         head and winner likelihood, before any delta_RL)
+        joint_calibration the penalty / alpha grid (calibrate_penalties)
+        joint_params    the lookahead parameters the loop used
     """
     from src import training as T
     from valuation_model.training import train as train_epochs
@@ -266,9 +415,40 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
     if verbose:
         print(f"  joint cycle 0: {history[-1]}", flush=True)
 
-    # Freeze forward_intrinsic for every later cycle.
+    # Freeze forward_intrinsic for every later cycle (and the shared
+    # effect's tau head with freeze_tau, so the lookahead's inputs --
+    # mu, sigma, tau and the pre-lot state -- stay exactly fixed).
     for p in model.intrinsic.parameters():
         p.requires_grad_(False)
+    if settings.get("freeze_tau", True) and getattr(model, "shared_effect", False):
+        for p in model.shared.parameters():
+            p.requires_grad_(False)
+    exact_reuse = bool(settings.get("freeze_tau", True)) or not getattr(
+        model, "shared_effect", False)
+
+    # Penalties and alpha, chosen on the latest training edition of the
+    # report edition's kind with the cycle-0 network.
+    calibration = None
+    if settings.get("calibrate", True):
+        t0 = time.time()
+        frame0 = season_frame(model, train_ds, device, norm)
+        cal_year = calibration_edition(frame0["auction_year"].unique(),
+                                       val_ds.training_df["auction_year"].unique())
+        if cal_year is not None:
+            calibration, params = calibrate_penalties(
+                frame0[frame0["auction_year"] == cal_year], tag_table, params,
+                settings, min_squad, verbose=verbose)
+            per_team.clear()
+            best = calibration.loc[calibration["score"].idxmin()]
+            history[0].update(calibration_edition=int(cal_year),
+                              penalty_scale=float(best["penalty_scale"]),
+                              money_weight=float(best["money_weight"]),
+                              calibration_score=float(best["score"]),
+                              seconds_calibration=round(time.time() - t0, 1))
+            if verbose:
+                print(f"  joint: penalties x{best['penalty_scale']}, alpha "
+                      f"{best['money_weight']} (chosen on {cal_year}, score "
+                      f"{best['score']:.3f})", flush=True)
 
     delta_tr = np.zeros(len(train_ds))
     delta_va = np.zeros(len(val_ds))
@@ -279,16 +459,20 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
         * float(settings["lr_scale"]))
     damping = float(settings["damping"])
     policy, look_va_rows, episodes = None, None, None
+    look_tr = look_va = None
     fine_tune = []
+    no_bid_rule = str(settings.get("no_bid_rule", "one_sided"))
 
     for cycle in range(1, int(settings["cycles"]) + 1):
         t0 = time.time()
         frame_tr = season_frame(model, train_ds, device, norm)
         frame_va = season_frame(model, val_ds, device, norm)
-        look_tr = lookahead_by_edition(frame_tr, tag_table, params, settings,
-                                       min_squad, verbose=verbose)
-        look_va = lookahead_by_edition(frame_va, tag_table, params, settings,
-                                       min_squad, verbose=verbose)
+        if (look_tr is None or settings.get("recompute_lookahead", False)
+                or not exact_reuse):
+            look_tr = lookahead_by_edition(frame_tr, tag_table, params, settings,
+                                           min_squad, verbose=verbose)
+            look_va = lookahead_by_edition(frame_va, tag_table, params, settings,
+                                           min_squad, verbose=verbose)
         t_look = time.time() - t0
 
         from src.training import MEGA_AUCTION_SEASONS
@@ -308,8 +492,8 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
         rows_va = policy_rows(frame_va, look_va, tag_table, policy, min_squad)
         look_va_rows = rows_va
 
-        target_tr = delta_targets(frame_tr, rows_tr, settings["clip"])
-        target_va = delta_targets(frame_va, rows_va, settings["clip"])
+        target_tr = delta_targets(frame_tr, rows_tr, settings["clip"], no_bid_rule)
+        target_va = delta_targets(frame_va, rows_va, settings["clip"], no_bid_rule)
         new_tr = np.where(np.isfinite(target_tr),
                           damping * delta_tr + (1 - damping) * target_tr, delta_tr)
         new_va = np.where(np.isfinite(target_va),
@@ -332,11 +516,17 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
         preds = season_frame(model, val_ds, device, norm)
         acts = rows_tr["fqi_action"] if "fqi_action" in rows_tr else pd.Series([])
         decided = acts[acts >= 0]
+        finite_deltas = (rows_tr["delta"].replace(-np.inf, np.nan).to_numpy(float)
+                         if "delta" in rows_tr else np.array([np.nan]))
         history.append(cycle_metrics(preds, cycle, change, extra={
+            "share_bid_rows": float((rows_tr["c_rl"] > 0).mean()) if len(rows_tr) else np.nan,
+            "share_target_at_clip": float(np.mean(
+                np.abs(target_tr[np.isfinite(target_tr)]) >= float(settings["clip"]) - 1e-9))
+                if np.isfinite(target_tr).any() else np.nan,
             "train_decisions": int(len(decided)),
             "share_skip": float((decided == 0).mean()) if len(decided) else np.nan,
-            "mean_delta_action": float(np.nanmean(rows_tr["delta"].replace(
-                -np.inf, np.nan))) if len(decided) else np.nan,
+            "mean_delta_action": (float(np.nanmean(finite_deltas))
+                                  if np.isfinite(finite_deltas).any() else np.nan),
             "fqi_transitions": int(policy.n_transitions),
             "episode_return": float(episodes["episode_return"].mean()),
             "seconds_lookahead": round(t_look, 1),
@@ -361,6 +551,9 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
         joint_delta_val=delta_va,
         joint_fine_tune_history=fine_tune,
         joint_cycle0_predictions=cycle0_predictions,
+        joint_calibration=calibration,
+        joint_params={k: (v.tolist() if isinstance(v, np.ndarray) else v)
+                      for k, v in vars(params).items()},
         epochs_trained=result.get("epochs_trained", 0) + sum(
             len(h.get("train", [])) for h in fine_tune),
     )

@@ -513,6 +513,18 @@ joint:
   price_updates: 2
   price_refreshes: 8
   price_draws: 128
+  # Where the team would not bid: one_sided (pull down to base only) or
+  # base (lift every such row to the base price; the first version).
+  no_bid_rule: one_sided
+  # Penalty scale x money_weight grid, chosen on the latest training
+  # edition of the report edition's kind.
+  calibrate: true
+  calibrate_scales: [0.1, 0.25, 0.5, 1.0]
+  calibrate_money_weights: [0.5, 1.0, 2.0]
+  calibrate_solver: greedy
+  # Freeze tau with the intrinsic tower so the lookahead runs once.
+  freeze_tau: true
+  recompute_lookahead: false
   fqi:
     episodes: 300
     iterations: 6
