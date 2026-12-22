@@ -1189,6 +1189,19 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     data_cfg = config.get("data", {}) or {}
 
     ################################################################
+    # Rival-money features (data.rival_money_features): how far the
+    # rivals who need this player could go, from the pre-lot team
+    # states already in the frame (input_creation_2/rival_money.py).
+    # Built here, not in the replay, so cached builds serve both arms.
+    ################################################################
+
+    if data_cfg.get("rival_money_features", False):
+        from input_creation_2.rival_money import add_rival_money_features
+        min_squad = data_cfg.get("min_squad_size") or 18
+        train_df = add_rival_money_features(train_df, min_squad)
+        val_df = add_rival_money_features(val_df, min_squad)
+
+    ################################################################
     # Input scaling: fit on TRAIN only, apply to both.
     #
     # Not optional on this data. The player block holds bat_runs up

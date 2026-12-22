@@ -141,6 +141,11 @@ data:
   # decides who could bid (above) and right-censors an outbid team that
   # could not afford the next bid. null turns it off (ablation).
   min_squad_size: 18
+  # Rival-money features in the team-state block (input_creation_2/
+  # rival_money.py): needy rivals, the richest and second-richest needy
+  # rival's maximum bid over base, the team's own. Added at training
+  # time from the frame's pre-lot states, so builds are unchanged.
+  rival_money_features: false
 
   # Upper end of a winner's row (and of any right-censored row). In an
   # English auction the runner-up sets the price, so a winner may have
