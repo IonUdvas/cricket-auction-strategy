@@ -134,3 +134,40 @@ class SquadIndex:
             for name in names
             if (season, name, c) in self._members
         }
+
+
+# Competitions only cricketers eligible for Indian domestic cricket (or bought
+# by an IPL side) appear in.  Used to tell an Indian player from a namesake who
+# has only ever played for, say, the Czech Republic.
+INDIAN_COMPETITIONS = ("Syed Mushtaq Ali Trophy", "Indian Premier League")
+
+
+class PlayerActivity:
+    """When and for whom each person has played, from the ball data."""
+
+    def __init__(self, deliveries):
+        d = deliveries
+        seen = pd.concat([
+            d[["match_date", "competition", "batting_team", "striker_id"]]
+            .set_axis(["date", "competition", "team", "pid"], axis=1),
+            d[["match_date", "competition", "bowling_team", "bowler_id"]]
+            .set_axis(["date", "competition", "team", "pid"], axis=1),
+        ]).dropna(subset=["pid"]).drop_duplicates()
+        self._last = pd.to_datetime(seen.groupby("pid")["date"].max()).dt.year.to_dict()
+        self._indian = set(
+            seen.loc[seen["competition"].isin(INDIAN_COMPETITIONS), "pid"])
+        self._teams = set(zip(seen["team"], seen["pid"]))
+
+    def stopped_before(self, person_id, year):
+        """True when his last recorded T20 was before `year`.  False for
+        someone with no record at all: absence says nothing about when."""
+        last = self._last.get(person_id)
+        return last is not None and last < int(year)
+
+    def from_country(self, candidates, country):
+        """The candidates who fit the auction list's `country`."""
+        if not isinstance(country, str) or not country.strip():
+            return set()
+        if country.strip() == "India":
+            return set(candidates) & self._indian
+        return {c for c in candidates if (country.strip(), c) in self._teams}

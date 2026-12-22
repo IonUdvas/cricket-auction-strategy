@@ -24,8 +24,10 @@ Resolution order for a single spelling, first match wins:
 
   1. an entry in the overrides CSV, keyed on the auction `playerId`
   2. an entry in the cricinfo resolution cache, also keyed on `playerId`
-  3. an exact match against any Cricsheet **name variant** (not just the
-     canonical name -- "Lokesh Rahul" only matches via the variant list)
+  3. an exact match against any known name of a person: every Cricsheet **name
+     variant** (not just the canonical name -- "Lokesh Rahul" only matches via
+     the variant list), and his everyday full name from player_crosswalk.parquet
+     when that is supplied (see `full_names`)
   4. a normalised match (case, accents, punctuation and spacing removed)
   5. a surname + initials signature match
   6. a surname match where the auction initials are a **subsequence** of the
@@ -39,6 +41,12 @@ domestic namesakes whose Cricsheet names are spelled out in full, neither of
 whom ever played for Mumbai, and the man everyone means is filed as "RG Sharma",
 four tiers down.  Terminating at the first ambiguous tier hid him -- along with
 Suryakumar Yadav, Axar Patel, Harshal Patel and most of the top of the auction.
+
+Cricsheet files most people under initials, so without the everyday names tiers
+5-6 are often the first to speak, and a single hit there can be the wrong man:
+"Harshal Patel" matches "H Patel" (Hiral Patel, USA) one tier before "HV Patel".
+Full names fix this twice over.  They let the right man match exactly, and they
+let `_given_name_allows` see that "H Patel" is a Hiral and turn him away.
 
 Anything that resolves to more than one person, or to none, is left
 **unresolved** and reported.  An unresolved player gets an empty stats row with
@@ -79,6 +87,11 @@ _PARTICLES = {
     "van", "von", "der", "den", "de", "du", "di", "da", "das", "dos",
     "la", "le", "ten", "ter", "af", "op",
 }
+
+
+# Seasons without a recorded T20 after which an initials-only match to someone is
+# taken to be a namesake.
+RETIRED_AFTER = 4
 
 
 def _tokens(name, join_hyphens=True):
@@ -201,6 +214,28 @@ def _within_one_edit(a, b):
     return edits + (len(b) - j) + (len(a) - i) <= 1
 
 
+def _same_given_name(a, b):
+    """
+    True when two spelled-out given names could be one man's: equal, a short
+    form ("Phil"/"Philip", "Dan"/"Daniel"), or a spelling variant
+    ("Liton"/"Litton", "Ankeet"/"Ankit").
+    """
+    if a == b:
+        return True
+    short, long = sorted((a, b), key=len)
+    if len(short) >= 3 and long.startswith(short):
+        return True
+    if len(short) < 5:
+        return False
+    if _within_one_edit(a, b):
+        return True
+    # Two edits, one of them a dropped letter, only when they also start alike.
+    if a[:3] != b[:3]:
+        return False
+    return any(_within_one_edit(x[:i] + x[i + 1:], y)
+               for x, y in ((a, b), (b, a)) for i in range(3, len(x)))
+
+
 def _is_subsequence(short, long):
     """Every letter of `short`, in order, appears in `long`."""
     it = iter(long)
@@ -208,7 +243,8 @@ def _is_subsequence(short, long):
 
 
 class PlayerIdentityResolver:
-    def __init__(self, people, overrides=None, resolution=None, squad_index=None):
+    def __init__(self, people, overrides=None, resolution=None, squad_index=None,
+                 full_names=None, activity=None):
         """
         people     : people.parquet from pipelines.build_bbb
                      (person_id, canonical_name, name_variants, key_cricinfo)
@@ -226,9 +262,20 @@ class PlayerIdentityResolver:
         if Cricsheet ever reissued it.  `key_cricinfo` is a bijection onto
         person_id over every person in the ball data, so storing the
         verifiable one costs nothing.
+
+        full_names : optional DataFrame/path -- player_crosswalk.parquet, with
+                     columns person_id, display_name, method.  Each person's
+                     everyday name ("Harshal Patel" for "HV Patel"), joined on
+                     the Cricinfo id.  Rows that were themselves matched by
+                     name are ignored: they would only repeat a guess.
+        activity   : optional PlayerActivity.  Separates people with exactly
+                     the same name by country, and stops an initials match from
+                     landing on someone who had long retired (the uncapped
+                     Avinash Singh of 2023 on Amit Singh, last seen in 2012).
         """
         self.people = people.copy()
         self.squad_index = squad_index
+        self.activity = activity
 
         self._by_variant = {}
         self._by_norm = {}
@@ -236,20 +283,32 @@ class PlayerIdentityResolver:
         self._by_surname = {}
         self._given = {}
 
-        for row in people.itertuples(index=False):
-            for variant in str(row.name_variants).split("|"):
+        known = {row.person_id: str(row.name_variants).split("|")
+                 for row in people.itertuples(index=False)}
+        if full_names is not None:
+            fn = (pd.read_parquet(full_names)
+                  if isinstance(full_names, str) else full_names)
+            if "method" in fn.columns:
+                fn = fn[fn["method"] == "cricinfo_key"]
+            fn = fn.dropna(subset=["person_id", "display_name"])
+            for person, name in zip(fn["person_id"], fn["display_name"]):
+                if person in known and name not in known[person]:
+                    known[person].append(name)
+
+        for person_id, variants in known.items():
+            for variant in variants:
                 variant = variant.strip()
                 if not variant:
                     continue
-                self._by_variant.setdefault(variant, set()).add(row.person_id)
-                self._by_norm.setdefault(normalize_name(variant), set()).add(row.person_id)
-                self._given.setdefault(row.person_id, set()).update(
+                self._by_variant.setdefault(variant, set()).add(person_id)
+                self._by_norm.setdefault(normalize_name(variant), set()).add(person_id)
+                self._given.setdefault(person_id, set()).update(
                     given_tokens(variant)
                 )
                 for sig in name_signatures(variant):
-                    self._by_sig.setdefault(sig, set()).add(row.person_id)
+                    self._by_sig.setdefault(sig, set()).add(person_id)
                     self._by_surname.setdefault(sig[0], set()).add(
-                        (sig[1], row.person_id)
+                        (sig[1], person_id)
                     )
 
         self.overrides = {}
@@ -312,9 +371,7 @@ class PlayerIdentityResolver:
             return True
         if wanted & theirs:
             return True
-        return any(_within_one_edit(w, t)
-                   for w in wanted if len(w) >= 5
-                   for t in theirs if len(t) >= 5)
+        return any(_same_given_name(w, t) for w in wanted for t in theirs)
 
     def _surname_matches(self, player_name):
         """(signature hits, subsequence hits, prefix hits) over every reading
@@ -337,9 +394,19 @@ class PlayerIdentityResolver:
             prefix |= {p for c, p in pool if c.startswith(initials) and ok(p)}
         return exact_sig, subset, prefix
 
-    def _tiers(self, player_name):
+    def _still_playing(self, candidates, first_year):
+        """Drop anyone whose last T20 was more than RETIRED_AFTER years before
+        the first auction this playerId appears in."""
+        if self.activity is None or first_year is None:
+            return candidates
+        return {p for p in candidates if not
+                self.activity.stopped_before(p, first_year - RETIRED_AFTER)}
+
+    def _tiers(self, player_name, first_year=None):
         """(method_name, candidate_set) in strictness order, lazily thin."""
         exact_sig, subset, _ = self._surname_matches(player_name)
+        exact_sig = self._still_playing(exact_sig, first_year)
+        subset = self._still_playing(subset, first_year)
         tiers = [
             ("exact", self._by_variant.get(player_name)),
             ("normalised", self._by_norm.get(normalize_name(player_name))),
@@ -396,7 +463,8 @@ class PlayerIdentityResolver:
             )
         return next(iter(hits)) if len(hits) == 1 else None
 
-    def _resolve_name(self, player_name, contexts=()):
+    def _resolve_name(self, player_name, contexts=(), country=None,
+                      first_year=None):
         """
         Resolve one spelling.
 
@@ -426,7 +494,8 @@ class PlayerIdentityResolver:
         "unresolved" when nothing matched at all -- the two need different
         fixes, so they keep different names.
         """
-        tiers = [(how, hits) for how, hits in self._tiers(player_name) if hits]
+        tiers = [(how, hits) for how, hits
+                 in self._tiers(player_name, first_year) if hits]
         if not tiers:
             return None, "unresolved"
 
@@ -439,6 +508,11 @@ class PlayerIdentityResolver:
         if narrowed:
             return narrowed, f"{how}+squad"
 
+        if how in ("exact", "normalised") and self.activity is not None:
+            local = self.activity.from_country(hits, country)
+            if len(local) == 1:
+                return next(iter(local)), f"{how}+country"
+
         anchored = union & self._prefix_matches(player_name)
         if len(anchored) == 1:
             return next(iter(anchored)), f"{how}+prefix"
@@ -449,7 +523,8 @@ class PlayerIdentityResolver:
     # public API
     # ------------------------------------------------------------------
 
-    def resolve_player(self, player_id, player_names, contexts=()):
+    def resolve_player(self, player_id, player_names, contexts=(),
+                       country=None, first_year=None):
         """
         One answer for one auction playerId, from every spelling it has ever
         been listed under and every (season, franchise) it has ever carried.
@@ -464,7 +539,7 @@ class PlayerIdentityResolver:
         names = [n for n in dict.fromkeys(player_names) if pd.notna(n)]
         answers, methods, misses = {}, {}, []
         for name in names:
-            result = self._resolve_name(name, contexts)
+            result = self._resolve_name(name, contexts, country, first_year)
             person, how = result[0], result[1]
             if person is None:
                 if how == "ambiguous":
@@ -505,7 +580,8 @@ class PlayerIdentityResolver:
         )
 
     def resolve(self, roster, id_column="playerId", name_column="playerName",
-                team_column="playsForTeam", season_column="season_year"):
+                team_column="playsForTeam", season_column="season_year",
+                country_column="country"):
         """
         roster : DataFrame with the auction's own id and name columns.  It may
                  span several auction years; that is the intended use.
@@ -529,9 +605,16 @@ class PlayerIdentityResolver:
                  zip(grp[team_column], grp[season_column])]
                 if has_ctx else ()
             )
+            country = first_year = None
+            if country_column in out.columns:
+                country = next(iter(grp[country_column].dropna()), None)
+            if season_column in out.columns:
+                first_year = int(grp[season_column].min())
             decisions[pid_] = self.resolve_player(
-                pid_, list(grp[name_column]), contexts
+                pid_, list(grp[name_column]), contexts, country, first_year
             )
+
+        self._release_weaker_claims(out, decisions, id_column, name_column)
 
         out["person_id"] = [decisions[p][0] for p in out[id_column]]
         out["match_method"] = [decisions[p][1] for p in out[id_column]]
@@ -552,6 +635,42 @@ class PlayerIdentityResolver:
             for person, pids in claimed.items() if len(pids) > 1
         ]
         return out
+
+    def _release_weaker_claims(self, roster, decisions, id_column, name_column):
+        """
+        When one person is claimed by a playerId whose name is his exactly and
+        by another that only shares his surname and initials, the second claim
+        is a guess that the first one disproves: "Vijay Kumar" reaching Vinay
+        Kumar, whom the auction already lists under his own id.  It is left
+        unresolved.  A claim that shares a full given name is kept, because the
+        auction does carry the same man twice ("Akash Singh" and "Akash Maharaj
+        Singh").
+
+        When neither claim is by full name, both are guesses and at most one is
+        right, so both are released ("Avinash Singh" and "Digvesh Singh" meeting
+        at "DA Singh").
+        """
+        spelled = {}
+        for pid_, name in zip(roster[id_column], roster[name_column]):
+            if pd.notna(name):
+                spelled.setdefault(pid_, set()).update(given_tokens(name))
+        claims = {}
+        for pid_, (person, _) in decisions.items():
+            if person is not None:
+                claims.setdefault(person, []).append(pid_)
+        for person, pids in claims.items():
+            if len(pids) < 2:
+                continue
+            theirs = self._given.get(person, set())
+            sure = [p for p in pids
+                    if spelled.get(p, set()) & theirs
+                    or decisions[p][1].startswith(
+                        ("override", "cricinfo_cache", "exact", "normalised"))]
+            for p in pids:
+                if p not in sure:
+                    decisions[p] = (None, "claimed_by_namesake")
+                    self.unresolved.append(
+                        (p, roster.loc[roster[id_column] == p, name_column].iloc[0]))
 
     def report(self, roster_resolved=None):
         lines = []

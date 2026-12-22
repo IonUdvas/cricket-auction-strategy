@@ -92,6 +92,9 @@ DATA_KEYS_AFFECTING_BUILD = (
     "winner_upper_cap",
     "edition_context",
     "venue_impact",
+    "career_stats",
+    "career_groups",
+    "archetype_tags",
 )
 
 
