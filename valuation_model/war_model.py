@@ -40,6 +40,10 @@ When the lookahead plans for team k, the demand and purse features are
 computed from k's RIVALS only (k's own demand does not raise the price
 k pays) and from the state at the current lot, never a later one.
 
+As a price forecast for a lot that sells (two_part_forecast, fitted
+with sold_only): the point forecast is the mixture's median, base when
+p <= 1/2, and the war's size is base * exp(m).
+
 Pure numpy; the normal quantile comes from the standard library.
 """
 
@@ -188,16 +192,24 @@ def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
 
 
 def fit_war_model(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
-                  use_quality=False, l2=1.0, **array_kwargs):
+                  use_quality=False, l2=1.0, sold_only=False, **array_kwargs):
     """
     Fit a WarModel on past editions (see war_training_table). With
     use_quality the frames must carry predicted_mu from a model that did
     NOT train on those editions (rolling-origin predictions); in-sample
     predictions have seen the prices and would make q1/q2 look better
     than they are.
+
+    sold_only: fit on sold lots alone, so p_contested is the chance a
+    lot is contested GIVEN it sells -- what a price forecast for a sold
+    lot needs (two_part_forecast). The default, every lot, gives the
+    chance a lot on the list turns into a war, which is what a team
+    planning for later lots needs (the lookahead's WarPricer).
     """
     table = war_training_table(frames, tag_table, mega_years=mega_years,
                                use_quality=use_quality, **array_kwargs)
+    if sold_only:
+        table = table[table["sold"] > 0]
     features = BASE_FEATURES + (QUALITY_FEATURES if use_quality else ())
     return WarModel(features=features, l2=l2).fit(table)
 
@@ -301,6 +313,29 @@ def mixture_quantile(q, base, p, m, s):
     z = np.vectorize(_NORMAL.inv_cdf)(inner) if inner.size else inner
     war = base * np.exp(np.maximum(m + s * z, 0.0))
     return np.where(q <= 1.0 - p, base, war)
+
+
+def two_part_forecast(model, table, quantile=0.8):
+    """
+    The two-part price forecast of every lot in `table` (training_table
+    rows: the features, and base): the chance the lot is contested,
+    p_contested; the war's size if it is, war_price = base * exp(m) (the
+    median of the contested part, at least base); the point forecast
+    price_median, the mixture's median (base when p <= 1/2: a lot is
+    more likely than not to go at base); price_q, the `quantile`
+    quantile; and p_war, the chance of 5x base or more.
+    """
+    keep = [c for c in ("auction_year", "auction_order", "playerId", "base",
+                        "price", "sold", "contested", "min_base_indian",
+                        "overseas", "mega") if c in table.columns]
+    out = table[keep].join(model.predict(table))
+    base = out["base"].to_numpy(float)
+    p, m, s = (out[c].to_numpy(float) for c in ("p_contested", "mult_mean", "mult_sd"))
+    out["war_price"] = base * np.exp(np.maximum(m, 0.0))
+    out["price_median"] = mixture_quantile(0.5, base, p, m, s)
+    out["price_q"] = mixture_quantile(quantile, base, p, m, s)
+    out["p_war"] = war_probability(p, m, s)
+    return out
 
 
 def war_probability(p, m, s, multiple=WAR_MULTIPLE):

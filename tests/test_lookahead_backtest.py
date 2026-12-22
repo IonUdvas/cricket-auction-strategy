@@ -19,6 +19,7 @@ from valuation_model.lookahead_backtest import (
     follow_policy,
     market_metrics,
     market_sim,
+    price_metrics,
     policy_table,
 )
 from valuation_model.lookahead_replay import attach_replay_state, run_lookahead
@@ -109,6 +110,38 @@ def test_market_sim_with_a_neutral_lookahead_matches_the_network():
     pd.testing.assert_frame_equal(a, b)
     m = market_metrics(a)
     assert {"MdAPE", "contested_auc", "buyer_top3", "spearman"} <= set(m)
+
+
+def test_market_sim_war_estimate_is_the_contested_draws_median():
+    frame = _market_frame(seed=28)
+    s = market_sim(frame, n_draws=500)
+    assert "war_estimate" in s
+    some = s["p_contested"] > 0
+    # A war's price is above base; the overall median sits at or below it.
+    assert (s.loc[some, "war_estimate"] > s.loc[some, "base"]).all()
+    assert (s.loc[some, "war_estimate"] >= s.loc[some, "estimate"] - 1e-9).all()
+    assert s.loc[~some, "war_estimate"].isna().all()
+    m = market_metrics(s)
+    if (s["actual"] > s["base"] * (1 + 1e-6)).any():
+        assert {"medAE_contested", "mean_abs_log_contested",
+                "war_size_mean_abs_log"} <= set(m)
+
+
+def test_price_metrics_separates_contested_lots():
+    base = np.array([20.0, 20.0, 20.0, 50.0, 50.0])
+    actual = np.array([20.0, 20.0, 200.0, 50.0, 500.0])
+    # "Base everywhere" is perfect on the median and blind to the wars.
+    m = price_metrics(base, actual, base, p_contested=[0, 0, 1, 0, 1],
+                      war_price=[np.nan, np.nan, 200.0, np.nan, 250.0])
+    assert m["medAE"] == 0.0 and m["MdAPE"] == 0.0
+    assert m["share_contested"] == pytest.approx(0.4)
+    assert m["mean_abs_log_contested"] == pytest.approx(np.log(10.0))
+    assert m["medAE_contested"] == pytest.approx((180.0 + 450.0) / 2)
+    assert m["mean_abs_log_atbase"] == 0.0
+    assert m["contested_auc"] == 1.0
+    assert m["war_size_mean_abs_log"] == pytest.approx(np.log(2.0) / 2)
+    assert m["war_size_n"] == 2
+    assert price_metrics(base[:2], actual[:2], base[:2]) == {"n": 2}
 
 
 def test_market_sim_drops_teams_with_no_reservation():

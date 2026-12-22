@@ -260,8 +260,10 @@ def market_sim(frame, look=None, n_draws=4000, seed=0):
     """
     The simulated auction on every sold lot. One row per sold player:
     base, actual price, buyer, estimate (median simulated price),
-    p_contested (share of selling draws with two teams above base) and
-    buyer_rank (the buyer's place by share of draws won). `look`: the
+    p_contested (share of selling draws with two teams above base),
+    war_estimate (median simulated price over those contested draws:
+    the size of the war if there is one; NaN if no draw is contested)
+    and buyer_rank (the buyer's place by share of draws won). `look`: the
     lookahead rows (run_lookahead output) whose adjustment is added.
     Draws are seeded per lot, so two calls compare on the same noise.
     """
@@ -297,16 +299,19 @@ def market_sim(frame, look=None, n_draws=4000, seed=0):
         teams = g["team"].to_numpy()
         if keep.any():
             est = float(np.exp(np.median(np.where(t2[keep] > lb, t2[keep], lb))))
-            pc = float(np.mean(t2[keep] > lb))
+            war = t2[keep][t2[keep] > lb]
+            pc = float(len(war) / keep.sum())
+            war_est = float(np.exp(np.median(war))) if len(war) else np.nan
             wins = np.bincount(np.argmax(lv[keep], axis=1), minlength=len(g))
         else:
-            est, pc, wins = base, 0.0, np.zeros(len(g))
+            est, pc, war_est, wins = base, 0.0, np.nan, np.zeros(len(g))
         ranked = teams[np.argsort(-wins, kind="stable")]
         buyer = sold.loc[pid, "team"]
         rank = int(np.flatnonzero(ranked == buyer)[0]) + 1 if buyer in teams else len(g) + 1
         rows.append({"playerId": pid, "base": base,
                      "actual": float(sold.loc[pid, "auctionPrice"]), "buyer": buyer,
-                     "estimate": est, "p_contested": pc, "buyer_rank": rank,
+                     "estimate": est, "p_contested": pc, "war_estimate": war_est,
+                     "buyer_rank": rank,
                      "overseas": bool(str(g["isPlayerOverseas"].iloc[0]).lower()
                                       in ("true", "1", "yes"))})
     return pd.DataFrame(rows)
@@ -321,25 +326,61 @@ def _auc(score, label):
     return float((r[label].sum() - n1 * (n1 + 1) / 2) / (n1 * (len(label) - n1)))
 
 
-def market_metrics(sim):
-    """The master notebook's headline price metrics, from market_sim rows."""
-    if len(sim) < 3:
-        return {"n": int(len(sim))}
-    est, act = sim["estimate"].to_numpy(float), sim["actual"].to_numpy(float)
+def price_metrics(estimate, actual, base, p_contested=None, war_price=None):
+    """
+    Point-forecast errors on sold lots, overall and on the contested
+    ones (sold above base), where a model that says "base" everywhere
+    cannot hide:
+
+        MdAPE, medAE, median_log_ratio, mean_abs_log, spearman  all lots
+        *_contested   the same on contested lots
+        mean_abs_log_atbase   on lots sold at base
+        contested_auc         p_contested against contested, when given
+        war_size_mean_abs_log mean |log(war_price / price)| on contested
+                              lots: the size of the war, given there is
+                              one, when war_price is given
+    """
+    est, act = np.asarray(estimate, float), np.asarray(actual, float)
+    base = np.asarray(base, float)
+    if len(est) < 3:
+        return {"n": int(len(est))}
     lr = np.log(est / act)
-    contested = act > sim["base"].to_numpy(float) * (1 + 1e-6)
+    contested = act > base * (1 + 1e-6)
     out = {
-        "n": int(len(sim)), "share_contested": float(contested.mean()),
+        "n": int(len(est)), "share_contested": float(contested.mean()),
         "MdAPE": float(np.median(np.abs(est - act) / act) * 100),
         "medAE": float(np.median(np.abs(est - act))),
         "median_log_ratio": float(np.median(lr)),
         "mean_abs_log": float(np.mean(np.abs(lr))),
         "spearman": float(spearmanr(est, act).correlation),
-        "contested_auc": _auc(sim["p_contested"], contested),
-        "buyer_top1": float((sim["buyer_rank"] == 1).mean()),
-        "buyer_top3": float((sim["buyer_rank"] <= 3).mean()),
     }
+    if p_contested is not None:
+        out["contested_auc"] = _auc(p_contested, contested)
     if contested.any():
-        out["mean_abs_log_contested"] = float(np.mean(np.abs(lr[contested])))
-        out["median_log_ratio_contested"] = float(np.median(lr[contested]))
+        c = contested
+        out["medAE_contested"] = float(np.median(np.abs(est[c] - act[c])))
+        out["MdAPE_contested"] = float(np.median(np.abs(est[c] - act[c]) / act[c]) * 100)
+        out["mean_abs_log_contested"] = float(np.mean(np.abs(lr[c])))
+        out["median_log_ratio_contested"] = float(np.median(lr[c]))
+        if war_price is not None:
+            w = np.asarray(war_price, float)[c]
+            ok = np.isfinite(w) & (w > 0)
+            out["war_size_mean_abs_log"] = (float(np.mean(np.abs(np.log(w[ok] / act[c][ok]))))
+                                            if ok.any() else np.nan)
+            out["war_size_n"] = int(ok.sum())
+    if (~contested).any():
+        out["mean_abs_log_atbase"] = float(np.mean(np.abs(lr[~contested])))
+    return out
+
+
+def market_metrics(sim):
+    """The master notebook's headline price metrics, from market_sim rows
+    (price_metrics, plus the buyer's rank)."""
+    if len(sim) < 3:
+        return {"n": int(len(sim))}
+    out = price_metrics(sim["estimate"], sim["actual"], sim["base"],
+                        p_contested=sim["p_contested"],
+                        war_price=sim["war_estimate"] if "war_estimate" in sim else None)
+    out["buyer_top1"] = float((sim["buyer_rank"] == 1).mean())
+    out["buyer_top3"] = float((sim["buyer_rank"] <= 3).mean())
     return out
