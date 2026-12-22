@@ -86,6 +86,7 @@ from valuation_model.residual_fqi import (
     policy_frame,
     simulate,
 )
+from valuation_model.war_model import edition_tags, tag_tables_by_edition
 
 
 JOINT_DEFAULTS = {
@@ -145,20 +146,17 @@ def joint_settings(cfg):
 
 def tag_table_from_frames(*frames):
     """
-    The archetype tag table (playerId x ARCHETYPES, bool) from the
-    role12_* columns the replay engine writes, or None when the frames
-    were built without the archetype table.
+    {auction_year: archetype tag table (playerId x ARCHETYPES, bool)} from
+    the role12_* columns the replay engine writes, or None when the frames
+    were built without the archetype table. By edition, because with
+    data.archetype_tags as_of a player's tags change between auctions.
     """
     cols = [f"role12_{a}" for a in ARCHETYPES]
-    parts = [f[["playerId"] + cols] for f in frames
+    parts = [f[["playerId", "auction_year"] + cols] for f in frames
              if f is not None and all(c in f.columns for c in cols)]
     if not parts:
         return None
-    t = (pd.concat(parts, ignore_index=True)
-           .drop_duplicates("playerId", keep="last")
-           .set_index("playerId"))
-    t.columns = list(ARCHETYPES)
-    return t.astype(float) > 0.5
+    return tag_tables_by_edition(pd.concat(parts, ignore_index=True))
 
 
 def season_frame(model, dataset, device, normalisation):
@@ -185,7 +183,8 @@ def lookahead_by_edition(frame, tag_table, params, settings, min_squad_size,
         f = frame[frame["auction_year"] == year]
         t0 = time.time()
         out[year] = run_lookahead(
-            f, tag_table, params=params, min_squad_size=min_squad_size,
+            f, edition_tags(tag_table, year), params=params,
+            min_squad_size=min_squad_size,
             price_draws=int(settings["price_draws"]),
             price_updates=int(settings["price_updates"]),
             price_refreshes=int(settings["price_refreshes"]),
@@ -201,7 +200,7 @@ def policy_rows(frame, lookahead, tag_table, policy, min_squad_size):
     rows = []
     for year, look in lookahead.items():
         f = frame[frame["auction_year"] == year]
-        rows.append(policy_frame(look, f, tag_table, policy,
+        rows.append(policy_frame(look, f, edition_tags(tag_table, year), policy,
                                  min_squad_size=min_squad_size))
     return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
@@ -390,7 +389,7 @@ def calibrate_penalties(frame, tag_table, params, settings, min_squad_size,
             p = replace(scaled_params(params, scale, alpha),
                         solver=str(settings.get("calibrate_solver") or params.solver))
             t0 = time.time()
-            out = run_lookahead(frame, tag_table, params=p,
+            out = run_lookahead(frame, edition_tags(tag_table, year), params=p,
                                 min_squad_size=min_squad_size,
                                 price_draws=int(settings["price_draws"]),
                                 mega=year in MEGA_AUCTION_SEASONS)
@@ -575,7 +574,8 @@ def train_joint(prep, seed=None, cfg=None, archetype_df=None, verbose=True):
 
         from src.training import MEGA_AUCTION_SEASONS
         editions = [
-            EpisodeEdition(frame_tr[frame_tr["auction_year"] == y], tag_table,
+            EpisodeEdition(frame_tr[frame_tr["auction_year"] == y],
+                           edition_tags(tag_table, y),
                            mega=int(y) in MEGA_AUCTION_SEASONS,
                            min_squad_size=min_squad)
             for y in sorted(frame_tr["auction_year"].unique())

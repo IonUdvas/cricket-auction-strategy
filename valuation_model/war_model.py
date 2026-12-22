@@ -188,6 +188,11 @@ def tag_tables_by_edition(frame):
     return out
 
 
+def edition_tags(tag_table, year):
+    """The tag table for one edition, from one table for all or {year: table}."""
+    return tag_table[year] if isinstance(tag_table, dict) else tag_table
+
+
 def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
                        use_quality=False, **array_kwargs):
     """
@@ -204,8 +209,7 @@ def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
                   if "auction_year" in frames.columns else {None: frames})
     tables = []
     for year in sorted(frames, key=lambda y: (y is None, y)):
-        tags = tag_table[year] if isinstance(tag_table, dict) else tag_table
-        arr = EditionArrays(frames[year], tags, **array_kwargs)
+        arr = EditionArrays(frames[year], edition_tags(tag_table, year), **array_kwargs)
         t = training_table(arr, mega=year in mega_years, use_quality=use_quality)
         if year is not None:
             t["auction_year"] = year
