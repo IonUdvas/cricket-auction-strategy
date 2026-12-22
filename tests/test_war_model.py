@@ -39,6 +39,7 @@ from valuation_model.war_model import (
     lot_features,
     mixture_quantile,
     sample_prices,
+    two_part_forecast,
     war_probability,
     war_training_table,
 )
@@ -139,6 +140,38 @@ def test_backtest_fits_on_earlier_editions_only():
     assert metrics["auc_contested"] < 0.3
     assert len(scored) == test.sum()
     assert {"p_contested", "p_war", "price_median", "price_q"} <= set(scored.columns)
+
+
+def test_two_part_forecast_is_base_or_the_war_price():
+    t = _synthetic_table()
+    model = WarModel().fit(t)
+    f = two_part_forecast(model, t, quantile=0.8)
+    assert len(f) == len(t)
+    for c in ("p_contested", "war_price", "price_median", "price_q", "p_war"):
+        assert c in f
+    assert (f["war_price"] >= f["base"] - 1e-9).all()
+    likely = f["p_contested"] > 0.5
+    # More likely than not at base: the point forecast is base.
+    assert np.allclose(f.loc[~likely, "price_median"], f.loc[~likely, "base"])
+    # Otherwise a point in the war part (at least base: the multiple is
+    # floored at 1, so a war predicted below base reads as base).
+    assert (f.loc[likely, "price_median"] >= f.loc[likely, "base"] - 1e-9).all()
+    assert (f.loc[likely, "price_median"] > f.loc[likely, "base"]).mean() > 0.8
+    assert (f["price_q"] >= f["price_median"] - 1e-9).all()
+    np.testing.assert_allclose(
+        f["price_median"],
+        mixture_quantile(0.5, f["base"], f["p_contested"], f["mult_mean"], f["mult_sd"]))
+
+
+def test_fit_war_model_sold_only_conditions_on_a_sale():
+    frames = _editions()
+    tags = _tag_table(40, seed=0)
+    table = war_training_table(frames, tags)
+    every = fit_war_model(frames, tags, l2=5.0)
+    sold = fit_war_model(frames, tags, l2=5.0, sold_only=True)
+    assert every.n_lots_ == len(table)
+    assert sold.n_lots_ == int((table["sold"] > 0).sum())
+    assert sold.n_contested_ == every.n_contested_
 
 
 # ---------------------------------------------------------------------
