@@ -110,9 +110,9 @@ JOINT_DEFAULTS = {
     # PR 12-13 targets, about +1 log too high on every bid row).
     "delta_scale": "value",
     # Choose a common scale on the role / squad / must penalties and
-    # money_weight on the latest training edition (the same rule for
-    # every report edition), by how well the simulated auction with that
-    # setting's delta_RL reproduces its prices (market_score).
+    # money_weight on the latest training edition of the report
+    # edition's kind (mega or mini), by how well the simulated auction
+    # with that setting's delta_RL reproduces its prices (market_score).
     "calibrate": True,
     "calibrate_scales": [0.1, 0.25, 0.5, 1.0],
     "calibrate_money_weights": [0.5, 1.0, 2.0],
@@ -345,11 +345,15 @@ def scaled_params(params, scale, money_weight):
 
 
 def calibration_edition(train_years, report_years):
-    """The latest training edition before the first report edition,
-    whatever kind of auction (mega or mini) either is."""
-    first = int(min(report_years))
-    earlier = [int(y) for y in train_years if int(y) < first]
-    return max(earlier) if earlier else None
+    """The latest training edition of the first report edition's kind."""
+    from src.training import MEGA_AUCTION_SEASONS
+
+    train_years = sorted(int(y) for y in train_years)
+    if not train_years:
+        return None
+    kind = int(min(report_years)) in MEGA_AUCTION_SEASONS
+    same = [y for y in train_years if (y in MEGA_AUCTION_SEASONS) == kind]
+    return (same or train_years)[-1]
 
 
 def calibrate_penalties(frame, tag_table, params, settings, min_squad_size,

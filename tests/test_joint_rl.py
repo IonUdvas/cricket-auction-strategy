@@ -621,9 +621,9 @@ def test_market_score_and_lookahead_rows():
 def test_calibration_helpers():
     from src.joint_training import (calibrate_penalties, calibration_edition,
                                     calibration_score, scaled_params)
-    assert calibration_edition([2018, 2019, 2022, 2023, 2024], [2025]) == 2024
+    assert calibration_edition([2018, 2019, 2022, 2023, 2024], [2025]) == 2022
     assert calibration_edition([2018, 2019, 2022, 2023, 2024], [2026]) == 2024
-    assert calibration_edition([2025, 2026], [2025]) is None    # nothing earlier
+    assert calibration_edition([2019, 2020], [2025]) == 2020    # no mega: latest
     p = scaled_params(LookaheadParams(), 0.25, 2.0)
     assert p.squad_penalty == pytest.approx(50.0) and p.money_weight == 2.0
     assert np.allclose(np.asarray(p.role_penalty)[:-1], 25.0)
