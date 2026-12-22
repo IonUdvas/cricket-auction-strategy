@@ -3,10 +3,12 @@ import os
 import numpy as np
 import pandas as pd
 from input_creation_2.player_features.player_features import PlayerStatsAggregator, PlayerFeatureBuilder
+from input_creation_2.player_features.career_block import CareerBlock, IPL, TOTALS
 from input_creation_2.player_features.identity import PlayerIdentityResolver
-from input_creation_2.player_features.squad_index import SquadIndex
+from input_creation_2.player_features.squad_index import PlayerActivity, SquadIndex
 from input_creation_2.player_features.delivery_loader import load_deliveries
 from input_creation_2.player_features import demographics as demog
+from input_creation_2.asof_tags import AsOfTags
 from input_creation_2.auction_replay_engine import AuctionReplayEngine
 
 
@@ -30,7 +32,18 @@ class PlayerFeatureContext:
     """
 
     def __init__(self, bbb_dir, competitions=None, overrides=None,
-                 resolution=None, use_squads=True, verbose=True):
+                 resolution=None, use_squads=True, verbose=True,
+                 career_stats="raw", career_groups=None, asof_tags=False):
+        """
+        career_stats  : "raw" (121 totals and rates, undefined rates as 0) or
+                        "shrunk" (player_features/career_block.py)
+        career_groups : which groups of the shrunk block, None = all of them
+        asof_tags     : keep what is needed to recompute the performance tags
+                        at each auction (asof_tags.py), as `self.tagger`
+        """
+        if career_stats not in ("raw", "shrunk"):
+            raise ValueError(f"data.career_stats must be raw or shrunk, "
+                             f"not {career_stats!r}")
         need = ("deliveries.parquet", "fielding.parquet", "people.parquet")
         # The old pipeline took a path to one flat parquet, so this is the
         # first thing anyone upgrading gets wrong.  Say so, instead of listing
@@ -67,11 +80,30 @@ class PlayerFeatureContext:
             deliveries, competitions=competitions, fielding=fielding
         )
         self.builder = PlayerFeatureBuilder(self.aggregator)
+        self.career_block = None
+        if career_stats == "shrunk":
+            groups = {} if career_groups is None else {"groups": career_groups}
+            self.career_block = CareerBlock(
+                self.aggregator,
+                PlayerStatsAggregator(deliveries, competitions=[IPL]), **groups)
+        self.tagger = AsOfTags(deliveries) if asof_tags else None
+        # Everyday full names, keyed on the Cricinfo id.  Without them "Harshal
+        # Patel" can only be matched through initials, which hands him the
+        # record of another H Patel.  Written by pipelines.build_shot_attributes.
+        full_names = os.path.join(bbb_dir, "player_crosswalk.parquet")
+        if not os.path.exists(full_names):
+            print(f"  WARNING: {bbb_dir} has no player_crosswalk.parquet, so "
+                  f"players filed under initials are matched less reliably. "
+                  f"Run `python -m pipelines.build_shot_attributes` first.")
+            full_names = None
+
         self.resolver = PlayerIdentityResolver(
             people,
+            full_names=full_names,
             overrides=overrides,
             resolution=resolution,
             squad_index=SquadIndex(deliveries) if use_squads else None,
+            activity=PlayerActivity(deliveries),
         )
         self.verbose = verbose
         self.person_by_player = {}
@@ -88,7 +120,8 @@ class PlayerFeatureContext:
         """
         frames = []
         for year, df in rosters.items():
-            f = df[["playerId", "playerName", "playsForTeam"]].copy()
+            keep = ["playerId", "playerName", "playsForTeam", "country"]
+            f = df[[c for c in keep if c in df.columns]].copy()
             f["season_year"] = year
             frames.append(f)
         every = pd.concat(frames, ignore_index=True)
@@ -142,16 +175,21 @@ class PlayerFeatureContext:
         what the training rows actually carry.
         """
         roster = player_df[["playerId"]].drop_duplicates()
-        rows = [
-            self.builder.flatten(
-                self.aggregator.get_player_stats(
-                    self.person_by_player.get(pid_), auction_date
-                )
-            )
-            for pid_ in roster["playerId"]
-        ]
+        people = [self.person_by_player.get(p) for p in roster["playerId"]]
+        if self.career_block is not None:
+            rows = [{**self.career_block.row(p, auction_date),
+                     **self.career_block.totals(p, auction_date)} for p in people]
+        else:
+            rows = [
+                self.builder.flatten(
+                    self.aggregator.get_player_stats(p, auction_date))
+                for p in people
+            ]
         features = pd.DataFrame(rows)
         features.insert(0, "playerId", roster["playerId"].to_numpy())
+
+        if self.career_block is not None:
+            features.attrs["not_inputs"] = tuple(TOTALS)
 
         assert len(features) == len(roster), "feature table lost or gained rows"
         assert features["playerId"].is_unique, "duplicate playerId in features"
@@ -159,8 +197,10 @@ class PlayerFeatureContext:
 
     @staticmethod
     def feature_column_names(features):
-        """The numeric block only -- never the join keys."""
-        return [c for c in features.columns if c not in ("playerId", "playerName")]
+        """The numeric block only -- never the join keys, nor totals that are
+        carried for the war model alone."""
+        skip = ("playerId", "playerName", *features.attrs.get("not_inputs", ()))
+        return [c for c in features.columns if c not in skip]
 
 class LabelEncoder:
 

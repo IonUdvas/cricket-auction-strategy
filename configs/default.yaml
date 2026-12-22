@@ -175,11 +175,27 @@ data:
   edition_context: false
   price_normalisation: purse
 
-  # Home-venue Impact: how good a player is at the BIDDING team's home
-  # grounds (configs/home_grounds.yaml), from the venue-impact feed
-  # notebook. Adds six player-block columns per row:
-  #   venue_{bat,bowl}_impact_home   venue-specific Impact/ball there
-  #   venue_{bat,bowl}_fit_home      the venue part alone (vs his overall)
+  # The career-record block. raw: 121 totals and rates, with undefined
+  # rates written as 0 (a batter who never bowled has an economy of 0,
+  # the best there is) and rates from 6 balls counting as much as rates
+  # from 6,000. shrunk: one column per fact, every rate pulled towards
+  # the league average by 120 balls, plus last-20-match form and the IPL
+  # record (input_creation_2/player_features/career_block.py).
+  # career_groups picks among career, recent and ipl; null = all three.
+  career_stats: shrunk
+  career_groups: null
+
+  # Opener, finisher, death bowler and the other performance tags.
+  # static: player_archetypes.csv, one table built from everything known
+  # today, used for every auction back to 2018. as_of: recomputed from
+  # the balls bowled before each auction (input_creation_2/asof_tags.py).
+  archetype_tags: as_of
+
+  # Home-venue Impact: how good a player is at grounds like the BIDDING
+  # team's home grounds, from the venue-impact feed notebook. Adds six
+  # player-block columns per row:
+  #   venue_{bat,bowl}_impact_home   his rating plus his fit there
+  #   venue_{bat,bowl}_fit_home      the fit alone (vs how he does overall)
   #   venue_{bat,bowl}_is_missing    player not in the feed for that role
   # Needs the feed notebook's output attached (Add Input -> Notebooks);
   # it is found by its folder name, venue_impact/. feed_dir overrides
@@ -187,7 +203,17 @@ data:
   venue_impact:
     enabled: false
     feed_dir: null
+    # Home grounds are an input. home_grounds is the table for all seasons
+    # (a path); home_grounds_changes replaces teams in it, for every season
+    # or for the seasons named, e.g.
+    #   home_grounds_changes:
+    #     RCB: {2027: {chinnaswamy: 5, raipur: 2}}
     home_grounds: configs/home_grounds.yaml
+    home_grounds_changes: null
+    # rating: measured against what everybody does at a ground. expected:
+    # the first version, which also carried how good the ground is for
+    # batting (the same for every player), only to reproduce old runs.
+    basis: rating
 
 training:
 
@@ -250,6 +276,24 @@ training:
   # regularisation you were asking for. The weight matrices are what
   # overfit.
   weight_decay: 0.0001
+
+  # Lets the network drop an input column (valuation_model/column_lasso.py).
+  # A few thousand steps at 1e-4 leave a column with no signal on the
+  # random weights it was born with, and the weight decay above is too
+  # small to change that. After each step every column's weights lose
+  # learning_rate x column_lasso of their norm; a column the data does not
+  # defend reaches exactly 0. 0 turns it off, the default: with 1 the held-
+  # out likelihood was no better and the price error 0.007 higher on
+  # 2022-2024. Use it to see which columns the network can do without.
+  column_lasso: 0.0
+
+  # How hard a team's name is held back (valuation_model/team_shrink.py).
+  # 0: embeddings start at random and are free, as before. Above 0: all
+  # teams start identical and keep an effect only as far as their bids
+  # keep asking for one. Purse, squad and needs are not affected.
+  # 10 was chosen on the 2022-2024 auctions: same held-out likelihood, and
+  # the markdown for KKR's name alone falls from a third to a tenth.
+  team_shrink: 10.0
 
   # VERIFIED FIX. These three keys existed here and were never passed
   # to train(), which has accepted them since it was written. The

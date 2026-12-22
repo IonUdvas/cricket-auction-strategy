@@ -29,6 +29,7 @@ from input_creation_2.auction_dataset_utils import (
     PlayerFeatureContext,
     DEFAULT_PLAYER_CONTEXT_COLUMNS,
 )
+from input_creation_2.asof_tags import retag_role_block, retag_table
 from input_creation_2.auction_dataset import IPLAuctionDataset
 from input_creation_2.verification import (
     verify_year,
@@ -37,7 +38,9 @@ from input_creation_2.verification import (
 from valuation_model.models import *
 from valuation_model.losses import *
 from valuation_model.training import *
+from valuation_model.column_lasso import attach_column_lasso
 from valuation_model.scaling import fit_scalers
+from valuation_model.team_shrink import attach_team_shrink, start_teams_equal
 from valuation_model.batching import (
     LotBatchSampler,
     batched_loader,
@@ -199,13 +202,16 @@ def build_optimizer(model, cfg=None):
         else:
             decay.append(param)
 
-    return torch.optim.Adam(
+    optimizer = torch.optim.Adam(
         [
             {"params": decay, "weight_decay": decay_value},
             {"params": no_decay, "weight_decay": 0.0},
         ],
         lr=cfg.get("learning_rate", 3e-4),
     )
+    attach_column_lasso(optimizer, model, cfg.get("column_lasso") or 0.0)
+    attach_team_shrink(optimizer, model, cfg.get("team_shrink") or 0.0)
+    return optimizer
 
 
 def _train_kwargs(cfg=None):
@@ -484,6 +490,18 @@ def epochs_for_steps(steps, n_rows, batch_size, drop_last=False):
     return max(1, int(round(float(steps) / spe)))
 
 
+def player_input_options(data_cfg=None):
+    """data.career_stats, data.career_groups and data.archetype_tags, as
+    PlayerFeatureContext takes them."""
+    d = data_cfg if data_cfg is not None else (config.get("data", {}) or {})
+    tags = d.get("archetype_tags", "static")
+    if tags not in ("static", "as_of"):
+        raise ValueError(f"data.archetype_tags must be static or as_of, not {tags!r}")
+    return {"career_stats": d.get("career_stats", "raw"),
+            "career_groups": d.get("career_groups"),
+            "asof_tags": tags == "as_of"}
+
+
 def build_training_df(
         player_template=None,
         bid_template=None,
@@ -568,6 +586,7 @@ def build_training_df(
             competitions=competitions,
             overrides=overrides,
             resolution=resolution,
+            **player_input_options(),
         )
 
         # Identity is resolved across ALL years at once, before any year is
@@ -624,7 +643,12 @@ def build_training_df(
             auction_date,
             auction_max_purse=AUCTION_MAX_PURSES[year],
             player_context_columns=player_context_columns,
-            archetype_df=archetype_df,
+            archetype_df=(
+                archetype_df
+                if archetype_df is None or feature_context.tagger is None
+                else retag_table(archetype_df, feature_context.tagger,
+                                 feature_context.person_by_player,
+                                 auction_date)),
             # The SEASON, not the calendar year of auction_date. The
             # two differ for every edition auctioned in December --
             # see the note in build_training_samples.
@@ -805,6 +829,8 @@ def run_training_pipeline(
     config["model"].update(dims)
 
     model = ValuationModel.from_config(config, dims)
+    if (config.get("training") or {}).get("team_shrink"):
+        start_teams_equal(model)
 
     for name, p in model.named_parameters():
         if not torch.isfinite(p).all():
@@ -858,6 +884,7 @@ def prepare_holdout_data(
         data.drop_role_identity_columns
         data.drop_role_leaky_columns
         data.venue_impact            (only when enabled)
+        data.career_stats, data.career_groups, data.archetype_tags
 
     Nothing under model.* or training.*, and not the seed. So a sweep of 36
     model/training configs x 5 seeds needs ONE call to this function, not 180.
@@ -899,6 +926,7 @@ def prepare_holdout_data(
         competitions=competitions,
         overrides=overrides,
         resolution=resolution,
+        **player_input_options(),
     )
 
     # Registered over train + val together, so identity is one map across the
@@ -985,6 +1013,10 @@ def prepare_holdout_data(
         drop_identity_columns=data_cfg.get("drop_role_identity_columns", True),
         drop_leaky_columns=data_cfg.get("drop_role_leaky_columns", True),
     )
+    if feature_context.tagger is not None:
+        role_frame, role_columns = retag_role_block(
+            role_frame, role_columns, combined_df, feature_context.tagger,
+            feature_context.person_by_player, AUCTION_DATES)
 
     ################################################################
     # Age and last salary, built on the same train+val union and for
@@ -1164,6 +1196,8 @@ def add_venue_impact(train_df, val_df, bbb_dir, feature_context, vi_cfg):
         [train_df, val_df], feed_dir, deliveries,
         feature_context.person_by_player, AUCTION_DATES,
         home_grounds=home_grounds,
+        home_grounds_changes=vi_cfg.get("home_grounds_changes"),
+        basis=vi_cfg.get("basis", "rating"),
     )
     return train_df, val_df
 
@@ -1343,6 +1377,8 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     config["model"].update(dims)
 
     model = ValuationModel.from_config(config, dims)
+    if (config.get("training") or {}).get("team_shrink"):
+        start_teams_equal(model)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_rows = len(train_dataset)

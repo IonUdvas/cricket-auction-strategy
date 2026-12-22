@@ -41,19 +41,66 @@ looking for `shotquality/`, and `cricsheet_sources()` globs `cricsheet/*.zip`.
 
 ### Venue-impact feed (optional)
 
-`data.venue_impact.enabled: true` adds six player-block columns: how good a
-player is, by CAPE Impact per ball, at the bidding team's home grounds
-(`configs/home_grounds.yaml`), plus missing flags. The numbers come from the
-Kaggle notebook `venue-impact-feed.ipynb` (kept outside this repo), which writes
-`/kaggle/working/venue_impact/`. Attach that notebook to the training notebook
-with **Add Input → Notebooks**; `data_sources.venue_impact_dir()` finds it by
-the folder name `venue_impact/`. Its cutoffs must equal `AUCTION_DATES` in
-`src/training.py`: a later cutoff raises, an earlier one warns.
+`data.venue_impact.enabled: true` adds six player-block columns that answer one
+question: should this team target this player, given the grounds it plays at?
+For batting and for bowling, `venue_*_impact_home` is how good he is at grounds
+like the bidding team's home grounds, `venue_*_fit_home` is how much better or
+worse that is than how he does in general, and `venue_*_is_missing` marks players
+the feed does not have.
+
+The numbers come from the Kaggle notebook `venue-impact-feed.ipynb` (kept outside
+this repo), which writes `/kaggle/working/venue_impact/`. Attach that notebook to
+the training notebook with **Add Input → Notebooks**;
+`data_sources.venue_impact_dir()` finds it by the folder name `venue_impact/`. Its
+cutoffs must equal `AUCTION_DATES` in `src/training.py`: a later cutoff raises,
+an earlier one warns.
+
+**Home grounds are an input.** `configs/home_grounds.yaml` holds the grounds
+planned at each auction. To change them, name the teams:
+
+```yaml
+data:
+  venue_impact:
+    enabled: true
+    home_grounds_changes:
+      RCB: {2027: {chinnaswamy: 5, raipur: 2}}    # one season
+      DC: {arun jaitley: 1}                       # every season
+```
+
+To try other grounds on a trained network, without retraining or rebuilding:
+
+```python
+from input_creation_2.venue_impact import HomeVenueFeatures, feature_columns
+hv = HomeVenueFeatures.for_frame(val_df, feed_dir)
+hv.grounds(2026)                               # every ground that can be used
+val_df[feature_columns()] = hv.features(val_df, {"RCB": {"raipur": 1}})
+```
+
+A ground the feed does not have raises; it is never ignored.
 
 CAPE names are mapped to Cricsheet `person_id`s by matching per-match lines
 (runs, balls faced, balls bowled, runs conceded, wickets) between the feed's
 `cape_match_lines.parquet` and `deliveries.parquet`, with an exact-name
-fallback. The build prints how many players each route resolved.
+fallback. The build prints how many players each route resolved, and names any
+player whose record is split over two CAPE spellings.
+
+### What the network is told about a player
+
+| Config key | Values | |
+|---|---|---|
+| `data.career_stats` | `raw`, `shrunk` | `raw`: 121 totals and rates. An undefined rate is written as 0, so a batter who never bowled has the best economy there is. `shrunk`: one column per fact, each rate pulled to the league average by 120 balls, plus last-20-match form and the IPL record (`player_features/career_block.py`) |
+| `data.career_groups` | `null`, or some of `career`, `recent`, `ipl` | Which parts of the shrunk block to use |
+| `data.archetype_tags` | `static`, `as_of` | `static`: opener, finisher, death bowler and so on from `player_archetypes.csv`, one table made from everything known today. `as_of`: recomputed from the balls before each auction (`asof_tags.py`) |
+| `training.team_shrink` | 0 or more | How hard a team's name is held back. 0 is the old free embedding, which starts at random (`valuation_model/team_shrink.py`) |
+| `training.column_lasso` | 0 or more | Lets the network drop a column. Without it, a column with nothing to say keeps the random weights it started with (`valuation_model/column_lasso.py`) |
+
+Up to December 2026 the network was trained with `raw`, `static` and
+`team_shrink: 0`. The defaults are now `shrunk`, `as_of` and 10.
+
+Players are matched to their ball-by-ball record by `player_features/identity.py`.
+It needs `player_crosswalk.parquet` in the ball-by-ball folder (written by
+`pipelines.build_shot_attributes`): without it, a player Cricsheet files under
+initials can be given a namesake's record, and the build warns.
 
 ### Built, not stored
 
