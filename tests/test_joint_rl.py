@@ -557,21 +557,65 @@ def test_delta_targets():
                           "team": "A", "predicted_mu": [3.0, 1.0, 3.0, 3.0, 3.0],
                           "predicted_log_phi": [0.0, 0.2, 0.0, 0.0, 0.5],
                           "basePrice": [20.0, 20.0, 20.0, 20.0, 20.0]})
+    # value: the lookahead's planning value, about exp(mu + 1).
     rows = pd.DataFrame({"auction_year": 2024, "auction_order": [1, 2, 3, 5],
-                         "team": "A", "c_rl": [40.0, 0.0, 2000.0, 10.0]})
+                         "team": "A", "c_rl": [40.0, 0.0, 2000.0, 10.0],
+                         "value": [55.0, 8.0, 50.0, 30.0]})
     t = delta_targets(frame, rows, clip=1.5)
-    assert t[0] == pytest.approx(math.log(40.0) - 3.0)
-    # No bid, valuation e^1.2 already below base: left alone (one-sided).
+    # Bid: the lookahead's own markup on its value, log(c / v).
+    assert t[0] == pytest.approx(math.log(40.0 / 55.0))
+    # No bid, value 8 already below base 20: left alone (one-sided).
     assert t[1] == 0.0
-    assert t[2] == pytest.approx(1.5)                        # clipped
+    assert t[2] == pytest.approx(1.5)                        # log 40, clipped
     assert np.isnan(t[3])                                    # no lookahead row
-    # No bid, valuation e^3.5 above base 20: pulled down to it.
-    assert t[4] == pytest.approx(math.log(20.0) - 3.5)
+    # No bid, value 30 above base 20: pulled down to it.
+    assert t[4] == pytest.approx(math.log(20.0 / 30.0))
+    # A ceiling equal to the value is no correction at all.
+    same = delta_targets(frame, rows.assign(c_rl=[55.0, 0.0, 50.0, 0.0]), clip=1.5)
+    assert same[0] == pytest.approx(0.0) and same[2] == pytest.approx(0.0)
+    with pytest.raises(KeyError):
+        delta_targets(frame, rows.drop(columns="value"), clip=1.5)
+
+    # scale "mu", the PR 12-13 targets: measured against mu.
+    m = delta_targets(frame, rows, clip=1.5, scale="mu")
+    assert m[0] == pytest.approx(math.log(40.0) - 3.0)
+    assert m[1] == 0.0                                       # e^1.2 below base
+    assert m[4] == pytest.approx(math.log(20.0) - 3.5)
+    # The same ceiling-equals-value row is lifted by log v - mu.
+    m_same = delta_targets(frame, rows.assign(c_rl=[55.0, 0.0, 50.0, 0.0]),
+                           clip=1.5, scale="mu")
+    assert m_same[0] == pytest.approx(math.log(55.0) - 3.0)
     # The first version's rule lifts the below-base row to base.
-    old = delta_targets(frame, rows, clip=1.5, no_bid_rule="base")
+    old = delta_targets(frame, rows, clip=1.5, no_bid_rule="base", scale="mu")
     assert old[1] == pytest.approx(1.5)                      # log 20 - 1 = 2.0, clipped
+    lift = delta_targets(frame, rows, clip=1.5, no_bid_rule="base")
+    assert lift[1] == pytest.approx(math.log(20.0 / 8.0))
     with pytest.raises(ValueError):
         delta_targets(frame, rows, clip=1.5, no_bid_rule="lift")
+    with pytest.raises(ValueError):
+        delta_targets(frame, rows, clip=1.5, scale="median")
+
+
+def test_market_score_and_lookahead_rows():
+    from src.joint_training import delta_targets, lookahead_rows, market_score
+    frame = _edition(n_lots=10, seed=7)
+    tags = _tag_table(10, seed=7)
+    look = run_lookahead(frame, tags, price_draws=16)
+    rows = lookahead_rows(look)
+    assert (rows.loc[~rows["eligible"].astype(bool), "c_rl"] == 0).all()
+    elig = rows["eligible"].astype(bool)
+    assert np.allclose(rows.loc[elig, "c_rl"], rows.loc[elig, "ceiling"])
+    base = market_score(frame, None, n_draws=200)
+    sold = frame[frame["winner"]].drop_duplicates("auction_order")
+    assert base["sold_lots"] == len(sold) and np.isfinite(base["score"])
+    # No delta and an all-zero delta are the same market (common draws).
+    zero = market_score(frame, np.zeros(len(frame)), n_draws=200)
+    assert zero["score"] == pytest.approx(base["score"])
+    # A large lift raises every estimate.
+    up = market_score(frame, np.full(len(frame), 1.0), n_draws=200)
+    assert up["median_log_ratio"] > base["median_log_ratio"]
+    t = delta_targets(frame, rows, clip=1.5)
+    assert np.isfinite(market_score(frame, t, n_draws=200)["score"])
 
 
 def test_calibration_helpers():
@@ -602,13 +646,26 @@ def test_calibration_helpers():
         exact.loc[(exact["auction_order"] == o) & (exact["team"] == other), "ceiling"] = pr
     assert calibration_score(exact, frame)["score"] == pytest.approx(0.0, abs=1e-9)
 
-    table, best = calibrate_penalties(
-        frame, tags, LookaheadParams(),
-        {"calibrate_scales": [0.25, 1.0], "calibrate_money_weights": [1.0],
-         "calibrate_solver": "greedy", "price_draws": 16}, 18)
-    assert len(table) == 2 and set(table["penalty_scale"]) == {0.25, 1.0}
-    pick = table.loc[table["score"].idxmin()]
+    settings = {"calibrate_scales": [0.25, 1.0], "calibrate_money_weights": [1.0],
+                "calibrate_solver": "greedy", "price_draws": 16, "clip": 1.5,
+                "calibrate_draws": 200}
+    table, best = calibrate_penalties(frame, tags, LookaheadParams(), settings, 18)
+    # The network alone first (never chosen), then the grid.
+    assert list(table["setting"]) == ["network", "lookahead", "lookahead"]
+    grid = table[table["setting"] == "lookahead"]
+    assert set(grid["penalty_scale"]) == {0.25, 1.0}
+    assert grid["ceiling_score"].notna().all() and grid["mean_target"].notna().all()
+    pick = grid.loc[grid["score"].idxmin()]
     assert best.squad_penalty == pytest.approx(200.0 * pick["penalty_scale"])
+    # The PR 13 score: the ceilings alone as the market.
+    t2, b2 = calibrate_penalties(frame, tags, LookaheadParams(),
+                                 {**settings, "calibrate_by": "ceilings"}, 18)
+    assert list(t2["setting"]) == ["lookahead", "lookahead"]
+    assert b2.squad_penalty == pytest.approx(
+        200.0 * t2.loc[t2["score"].idxmin(), "penalty_scale"])
+    with pytest.raises(ValueError):
+        calibrate_penalties(frame, tags, LookaheadParams(),
+                            {**settings, "calibrate_by": "median"}, 18)
 
 
 def test_tag_table_from_role12_columns():
@@ -699,7 +756,9 @@ def test_train_joint_runs_cycles_and_keeps_the_intrinsic_tower_frozen():
     # Frozen inputs: the lookahead ran once (train + held-out), not per cycle.
     assert len(calls) == 2
     cal = res["joint_calibration"]
-    assert len(cal) == 2 and cal["edition"].nunique() == 1
+    assert len(cal) == 3 and cal["edition"].nunique() == 1
+    assert (cal["setting"] == "network").sum() == 1
+    assert np.isfinite(hist.loc[0, "calibration_network_score"])
     assert hist.loc[0, "penalty_scale"] in (0.25, 1.0)
     assert res["joint_params"]["squad_penalty"] == pytest.approx(
         200.0 * hist.loc[0, "penalty_scale"])

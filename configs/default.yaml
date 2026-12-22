@@ -516,12 +516,18 @@ joint:
   # Where the team would not bid: one_sided (pull down to base only) or
   # base (lift every such row to the base price; the first version).
   no_bid_rule: one_sided
+  # Targets measured against the lookahead's planning value, log(c_RL / v)
+  # (value), or against mu (mu: the PR 12-13 targets, ~+1 on bid rows).
+  delta_scale: value
   # Penalty scale x money_weight grid, chosen on the latest training
-  # edition of the report edition's kind.
+  # edition of the report edition's kind, by the simulated auction with
+  # each setting's delta_RL (market) or by the ceilings alone (ceilings).
   calibrate: true
   calibrate_scales: [0.1, 0.25, 0.5, 1.0]
   calibrate_money_weights: [0.5, 1.0, 2.0]
   calibrate_solver: greedy
+  calibrate_by: market
+  calibrate_draws: 1000
   # Freeze tau with the intrinsic tower so the lookahead runs once.
   freeze_tau: true
   recompute_lookahead: false
