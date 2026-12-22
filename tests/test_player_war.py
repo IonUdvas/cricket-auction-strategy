@@ -18,6 +18,7 @@ from valuation_model.player_war import (
     MARKET_FEATURES,
     NETWORK_FEATURES,
     PLAYER_FEATURES,
+    PLAYER_ROLES,
     PlayerWarModel,
     fit_player_war_model,
     mean_network_features,
@@ -46,8 +47,19 @@ def _table(n=600, seed=0, player_effect=2.0):
     return t
 
 
+PLAYER_COLUMNS = ("has_history", "exp_matches", "bat_runs", "bat_balls", "bat_fours",
+                  "bat_sixes", "bowl_runs", "bowl_balls", "bowl_wickets", "age",
+                  "age_is_missing", "last_salary", "last_salary_is_missing", "capped",
+                  *PLAYER_ROLES)
+
+
+def _with_players(f):
+    """f with every player column it lacks, all zero."""
+    return f.assign(**{c: 0.0 for c in PLAYER_COLUMNS if c not in f})
+
+
 def _frame(year=2023, **kwargs):
-    f = _edition(**kwargs).copy()
+    f = _with_players(_edition(**kwargs))
     f["auction_year"] = year
     return f
 
@@ -82,7 +94,7 @@ def test_player_features_shrink_rates_and_fill_gaps():
         "bat_runs": [24, 24, 24000, 0], "bat_balls": [10, 10, 10000, 0],
         "age": [np.nan, np.nan, 33, 27], "age_is_missing": [1, 1, 0, 0],
         "last_salary": [0, 0, 200, np.nan], "last_salary_is_missing": [1, 1, 0, 1]})
-    p = player_features(f)
+    p = player_features(_with_players(f))
     assert len(p) == 3 and not p.isna().any().any()
     # 240 off ten balls says little; 240 off ten thousand is his rate
     assert p["pl_strike_rate"][0] < 145 and p["pl_strike_rate"][1] > 235
@@ -90,6 +102,30 @@ def test_player_features_shrink_rates_and_fill_gaps():
     assert p["pl_age"].tolist() == [27, 33, 27]
     assert p["pl_no_salary"].tolist() == [1, 0, 1]
     assert p["pl_log_salary"].tolist() == pytest.approx([0, np.log(4), 0])
+
+
+def test_a_missing_player_column_raises_but_venue_is_optional():
+    f = _frame()
+    assert (player_features(f)[["pl_venue_bat", "pl_venue_bowl"]] == 0).all().all()
+    with pytest.raises(KeyError, match="bowl_runs"):
+        player_features(f.drop(columns="bowl_runs"))
+
+
+def test_each_edition_uses_its_own_tags():
+    """The same player needed in one edition and not in the other."""
+    f = _frame(2023)
+    tags = _tag_table(f["playerId"].nunique())
+    for c in tags.columns:
+        f[f"role12_{c}"] = f["playerId"].map(tags[c]).astype(int)
+    g = f.assign(auction_year=2025, **{f"role12_{c}": 0 for c in tags.columns})
+    g["role12_untagged"] = 1
+    both = pd.concat([f, g], ignore_index=True)
+    t = player_war_table(both)
+    cols = list(MARKET_FEATURES)
+    pd.testing.assert_frame_equal(t.loc[t["auction_year"] == 2023, cols],
+                                  player_war_table(f, tags)[cols])
+    assert not np.allclose(t.loc[t["auction_year"] == 2023, "needy"],
+                           t.loc[t["auction_year"] == 2025, "needy"])
 
 
 def _predictions(mu, observation="right", upper=100.0):

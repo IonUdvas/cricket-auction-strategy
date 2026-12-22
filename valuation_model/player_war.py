@@ -52,6 +52,7 @@ from valuation_model.war_model import (
     BASE_FEATURES,
     _ridge_logistic,
     _ridge_ols,
+    tag_tables_by_edition,
     war_training_table,
 )
 
@@ -80,6 +81,8 @@ _PRIOR_BALLS = 120.0
 _TYPICAL = {"runs_per_ball": 1.3, "boundaries_per_ball": 0.15,
             "conceded_per_ball": 1.4, "wickets_per_ball": 0.05}
 _TYPICAL_AGE = 27.0
+# In a build only when their switches are on; anything else must be there.
+_OPTIONAL = ("venue_bat_fit_home", "venue_bowl_fit_home")
 
 
 ########################################################################
@@ -91,13 +94,14 @@ def player_features(frame):
     """
     PLAYER_FEATURES for every lot of a training/validation frame (one row
     per lot and team; the player columns repeat over a lot's teams), with
-    auction_year and auction_order. A column the build does not have (the
-    venue columns, when venue_impact is off) reads as 0.
+    auction_year and auction_order. The venue columns read as 0 when the
+    build does not have them (venue_impact off); any other missing column
+    raises.
     """
     f = frame.drop_duplicates(LOT)
 
     def col(name):
-        if name not in f.columns:
+        if name in _OPTIONAL and name not in f.columns:
             return np.zeros(len(f))
         return pd.to_numeric(f[name], errors="coerce").fillna(0.0).to_numpy(float)
 
@@ -194,14 +198,17 @@ def share_contested_so_far(table):
     return out
 
 
-def player_war_table(frame, tag_table, network=None, **array_kwargs):
+def player_war_table(frame, tag_table=None, network=None, **array_kwargs):
     """
     One row per lot of `frame` (the training frame, the report edition's,
     or both): war_training_table's market features and outcomes, how the
     auction has gone so far, the player features and, given `network` (network_features of OUT-OF-SAMPLE
     predictions), the network's. A lot no team could bid on has no network
-    row; it gets the edition's means.
+    row; it gets the edition's means. tag_table: default, each edition's own
+    tags from the frame (tag_tables_by_edition).
     """
+    if tag_table is None:
+        tag_table = tag_tables_by_edition(frame)
     t = war_training_table(frame, tag_table, **array_kwargs)
     t = t.drop(columns="mega").merge(player_features(frame), on=LOT, how="left",
                                      validate="one_to_one")

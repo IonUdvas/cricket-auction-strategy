@@ -170,13 +170,32 @@ def training_table(arrays, mega=False, use_quality=False):
     return feats
 
 
+def tag_tables_by_edition(frame):
+    """
+    {auction_year: archetype tag table} from the role12_* columns the
+    replay writes. With data.archetype_tags as_of a player's tags change
+    from one auction to the next, so one table for all of them would give
+    the older auctions tags from the future.
+    """
+    from input_creation_2.archetypes import ARCHETYPES
+
+    columns = [f"role12_{a}" for a in ARCHETYPES]
+    out = {}
+    for year, g in frame.groupby("auction_year"):
+        t = g.drop_duplicates("playerId").set_index("playerId")[columns]
+        t.columns = list(ARCHETYPES)
+        out[year] = t.astype(float) > 0.5
+    return out
+
+
 def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
                        use_quality=False, **array_kwargs):
     """
     training_table() for several editions. `frames` is one DataFrame with
     an auction_year column (split by edition) or {year: frame}. Each
     frame needs the replay's team-state columns and the outcomes
-    (auctionPrice, and auctionStatus if it has one).
+    (auctionPrice, and auctionStatus if it has one). `tag_table` is one
+    table for every edition or {year: table} (tag_tables_by_edition).
     """
     from valuation_model.lookahead_replay import EditionArrays
 
@@ -185,7 +204,8 @@ def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
                   if "auction_year" in frames.columns else {None: frames})
     tables = []
     for year in sorted(frames, key=lambda y: (y is None, y)):
-        arr = EditionArrays(frames[year], tag_table, **array_kwargs)
+        tags = tag_table[year] if isinstance(tag_table, dict) else tag_table
+        arr = EditionArrays(frames[year], tags, **array_kwargs)
         t = training_table(arr, mega=year in mega_years, use_quality=use_quality)
         if year is not None:
             t["auction_year"] = year
