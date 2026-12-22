@@ -24,6 +24,7 @@ from valuation_model.player_war import (
     network_features,
     player_features,
     player_war_table,
+    share_contested_so_far,
 )
 from valuation_model.war_model import WarModel, two_part_forecast
 
@@ -31,7 +32,7 @@ from valuation_model.war_model import WarModel, two_part_forecast
 def _table(n=600, seed=0, player_effect=2.0):
     """Lots over four editions; only pl_matches moves the chance of a war."""
     rng = np.random.default_rng(seed)
-    names = MARKET_FEATURES + PLAYER_FEATURES + NETWORK_FEATURES
+    names = PlayerWarModel().features
     t = pd.DataFrame(rng.standard_normal((n, len(names))), columns=list(names))
     t["auction_year"] = np.repeat([2019, 2020, 2021, 2022], n // 4)
     t["auction_order"] = np.tile(np.arange(n // 4), 4)
@@ -56,7 +57,7 @@ def _frame(year=2023, **kwargs):
 # ---------------------------------------------------------------------
 
 def test_no_input_names_the_edition_or_its_kind():
-    names = MARKET_FEATURES + PLAYER_FEATURES + NETWORK_FEATURES
+    names = PlayerWarModel().features
     assert not [n for n in names if "mega" in n or "year" in n or "edition" in n]
     assert len(set(names)) == len(names)
 
@@ -139,11 +140,41 @@ def test_table_refuses_sold_lots_without_network_predictions():
 # The fit
 # ---------------------------------------------------------------------
 
-def test_market_features_alone_give_the_war_model():
+def test_market_features_alone_give_the_war_models_chance():
     t = _table()
-    a = PlayerWarModel(MARKET_FEATURES).fit(t).predict(t)
+    a = PlayerWarModel(MARKET_FEATURES, learn_from_unsold=False).fit(t).predict(t)
     b = WarModel(features=MARKET_FEATURES).fit(t).predict(t)
-    np.testing.assert_allclose(a, b, atol=1e-7)
+    np.testing.assert_allclose(a["p_contested"], b["p_contested"], atol=1e-7)
+
+
+def test_unsold_lots_teach_which_players_are_wanted():
+    """Few sold lots, many unsold ones, one player effect behind both."""
+    rng = np.random.default_rng(1)
+    t = _table(n=1200, player_effect=1.0)
+    wanted = 1 / (1 + np.exp(-(t["pl_age"] - 0.5)))
+    t["sold"] = (rng.random(len(t)) < wanted).astype(float)
+    t.loc[t["sold"] == 0, ["contested", "log_multiple", "price"]] = [0, np.nan, np.nan]
+    both = PlayerWarModel().fit(t).coefficients()
+    only = PlayerWarModel(learn_from_unsold=False).fit(t).coefficients()
+    assert both.loc["pl_age", "sold_logit"] == both.loc["pl_age", "contested_logit"]
+    assert both.loc["pl_age", "contested_logit"] > only.loc["pl_age", "contested_logit"] + 0.1
+    assert both.loc["needy", "sold_logit"] != both.loc["needy", "contested_logit"]
+
+
+def test_so_far_reads_only_earlier_lots_of_the_same_auction():
+    t = pd.DataFrame({"auction_year": [1, 1, 1, 1, 2], "auction_order": [3, 1, 2, 4, 1],
+                      "sold": [1.0, 1, 0, 1, 1], "contested": [0.0, 1, 0, 1, 1]})
+    s = share_contested_so_far(t)
+    assert s.tolist() == pytest.approx([0.5 / 11, 0, 0.5 / 11, 0, 0])
+    # a lot's own result and any later one change nothing before it
+    u = t.copy(); u.loc[u["auction_order"] >= 3, "contested"] = 1.0
+    assert share_contested_so_far(u)[:3].tolist() == pytest.approx(s[:3].tolist())
+
+
+def test_the_size_does_not_use_so_far():
+    m = PlayerWarModel().fit(_table())
+    assert "share_contested_so_far" not in m.size_features
+    assert np.isnan(m.coefficients().loc["share_contested_so_far", "log_multiple"])
 
 
 def test_player_and_network_inputs_move_the_chance_and_the_size():

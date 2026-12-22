@@ -237,10 +237,12 @@ over. Three pieces deal with it:
   edition from a fit on the earlier ones. The inputs are the same for every
   edition; nothing tells the model a mega auction from a mini one.
 - **Player war model** (`valuation_model/player_war.py`). The same two
-  regressions with two more groups of inputs, the player's record (career
-  rates, age, last price, roles, venue fit) and what the valuation network
+  regressions with three more groups of inputs: how often the auction's
+  earlier sales went above base, the player's record (career rates, age,
+  last price, roles, venue fit) and what the valuation network
   says about the lot (its top two team values, spread, and the chance and
-  size of a war in its simulated auction). The added groups carry their own
+  size of a war in its simulated auction). The chance of a war also learns
+  from unsold lots. The player and network groups carry their own
   penalty, chosen by leaving out one training edition at a time. The
   network's values on the training editions must come from fits that held
   those editions out (`src/held_out.py`).
