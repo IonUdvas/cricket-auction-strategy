@@ -1,0 +1,194 @@
+"""
+Tests for the player war model (valuation_model/player_war.py) and the
+held-out predictions it is fitted on (src/held_out.py).
+
+Run:  python -m pytest tests/test_player_war.py
+"""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+pytest.importorskip("scipy.optimize")
+
+from test_lookahead import _edition, _tag_table
+
+from src.held_out import hold_out
+from valuation_model.player_war import (
+    MARKET_FEATURES,
+    NETWORK_FEATURES,
+    PLAYER_FEATURES,
+    PlayerWarModel,
+    fit_player_war_model,
+    mean_network_features,
+    network_features,
+    player_features,
+    player_war_table,
+)
+from valuation_model.war_model import WarModel, two_part_forecast
+
+
+def _table(n=600, seed=0, player_effect=2.0):
+    """Lots over four editions; only pl_matches moves the chance of a war."""
+    rng = np.random.default_rng(seed)
+    names = MARKET_FEATURES + PLAYER_FEATURES + NETWORK_FEATURES
+    t = pd.DataFrame(rng.standard_normal((n, len(names))), columns=list(names))
+    t["auction_year"] = np.repeat([2019, 2020, 2021, 2022], n // 4)
+    t["auction_order"] = np.tile(np.arange(n // 4), 4)
+    t["playerId"] = np.arange(n)
+    t["base"], t["sold"] = 100.0, 1.0
+    p = 1 / (1 + np.exp(-player_effect * t["pl_matches"]))
+    t["contested"] = (rng.random(n) < p).astype(float)
+    size = 1.5 + 0.5 * t["nn_top2"] + 0.2 * rng.standard_normal(n)
+    t["log_multiple"] = np.where(t["contested"] > 0, size, np.nan)
+    t["price"] = np.where(t["contested"] > 0, 100 * np.exp(size), 100.0)
+    return t
+
+
+def _frame(year=2023, **kwargs):
+    f = _edition(**kwargs).copy()
+    f["auction_year"] = year
+    return f
+
+
+# ---------------------------------------------------------------------
+# One specification for every edition
+# ---------------------------------------------------------------------
+
+def test_no_input_names_the_edition_or_its_kind():
+    names = MARKET_FEATURES + PLAYER_FEATURES + NETWORK_FEATURES
+    assert not [n for n in names if "mega" in n or "year" in n or "edition" in n]
+    assert len(set(names)) == len(names)
+
+
+def test_the_same_lots_get_the_same_inputs_whatever_the_year():
+    f = _frame(2023)                                    # a mini auction
+    tags = _tag_table(f["playerId"].nunique())
+    a = player_war_table(f, tags)
+    b = player_war_table(f.assign(auction_year=2025), tags)   # a mega auction
+    cols = list(MARKET_FEATURES + PLAYER_FEATURES)
+    pd.testing.assert_frame_equal(a[cols], b[cols])
+    assert "mega" not in a
+
+
+# ---------------------------------------------------------------------
+# Inputs
+# ---------------------------------------------------------------------
+
+def test_player_features_shrink_rates_and_fill_gaps():
+    f = pd.DataFrame({
+        "auction_year": 2023, "auction_order": [1, 1, 2, 3], "basePrice": 50.0,
+        "bat_runs": [24, 24, 24000, 0], "bat_balls": [10, 10, 10000, 0],
+        "age": [np.nan, np.nan, 33, 27], "age_is_missing": [1, 1, 0, 0],
+        "last_salary": [0, 0, 200, np.nan], "last_salary_is_missing": [1, 1, 0, 1]})
+    p = player_features(f)
+    assert len(p) == 3 and not p.isna().any().any()
+    # 240 off ten balls says little; 240 off ten thousand is his rate
+    assert p["pl_strike_rate"][0] < 145 and p["pl_strike_rate"][1] > 235
+    assert p["pl_strike_rate"][2] == pytest.approx(130)
+    assert p["pl_age"].tolist() == [27, 33, 27]
+    assert p["pl_no_salary"].tolist() == [1, 0, 1]
+    assert p["pl_log_salary"].tolist() == pytest.approx([0, np.log(4), 0])
+
+
+def _predictions(mu, observation="right", upper=100.0):
+    return pd.DataFrame({
+        "auction_year": 2023, "auction_order": 1, "team": list("ABC"),
+        "basePrice": 100.0, "predicted_mu_effective": np.log(100.0) + np.array(mu),
+        "predicted_sigma": 0.5, "predicted_tau": 0.3, "winner": False,
+        "upper_bid": upper, "observation_type": observation, "auctionPrice": 100.0})
+
+
+def test_network_features_rise_with_the_networks_values_and_ignore_the_price():
+    low, high = _predictions([-2, -2, -2]), _predictions([1.5, 1, -2])
+    a, b = network_features(low).iloc[0], network_features(high).iloc[0]
+    assert b["nn_top1"] == pytest.approx(1.5) and b["nn_top2"] == pytest.approx(1.0)
+    assert b["nn_war_logit"] > a["nn_war_logit"]
+    pd.testing.assert_series_equal(
+        network_features(high.assign(auctionPrice=9999.0)).iloc[0], b)
+
+
+def test_network_features_leave_out_teams_that_could_not_bid():
+    p = _predictions([3.0, 1.0, 0.5])
+    p.loc[0, ["observation_type", "upper_bid"]] = ["left", 400.0]
+    assert network_features(p).iloc[0]["nn_top1"] == pytest.approx(1.0)
+
+
+def test_seeds_are_averaged_and_must_cover_the_same_lots():
+    a, b = _predictions([1.0, 0.0, -1.0]), _predictions([3.0, 0.0, -1.0])
+    assert mean_network_features([a, b])["nn_top1"][0] == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="different lots"):
+        mean_network_features([a, b.assign(auction_order=2)])
+
+
+def test_table_refuses_sold_lots_without_network_predictions():
+    f = _frame()
+    p = f.assign(predicted_mu_effective=np.log(f["basePrice"].astype(float)),
+                 predicted_sigma=0.5)
+    if "winner" not in p:
+        p["winner"] = False
+    table = player_war_table(f, _tag_table(f["playerId"].nunique()), network_features(p))
+    assert not table[list(NETWORK_FEATURES)].isna().any().any()
+    sold = table.loc[table["sold"] > 0, "auction_order"].iloc[0]
+    with pytest.raises(ValueError, match="no network predictions"):
+        player_war_table(f, _tag_table(f["playerId"].nunique()),
+                         network_features(p[p["auction_order"] != sold]))
+
+
+# ---------------------------------------------------------------------
+# The fit
+# ---------------------------------------------------------------------
+
+def test_market_features_alone_give_the_war_model():
+    t = _table()
+    a = PlayerWarModel(MARKET_FEATURES).fit(t).predict(t)
+    b = WarModel(features=MARKET_FEATURES).fit(t).predict(t)
+    np.testing.assert_allclose(a, b, atol=1e-7)
+
+
+def test_player_and_network_inputs_move_the_chance_and_the_size():
+    t = _table()
+    m = fit_player_war_model(t)
+    c = m.coefficients()
+    assert c["contested_logit"].drop("intercept").abs().idxmax() == "pl_matches"
+    assert c["log_multiple"].drop("intercept").abs().idxmax() == "nn_top2"
+    fc = two_part_forecast(m, t)
+    assert (fc["price_median"] >= t["base"] - 1e-9).all()
+
+
+def test_penalties_grow_when_the_added_inputs_are_noise():
+    noise = fit_player_war_model(_table(player_effect=0.0))
+    signal = fit_player_war_model(_table(player_effect=2.0))
+    assert noise.l2_chance > signal.l2_chance
+
+
+def test_a_larger_penalty_shrinks_only_the_added_inputs():
+    t = _table()
+    small = PlayerWarModel(l2_chance=3.0).fit(t).coefficients()["contested_logit"]
+    large = PlayerWarModel(l2_chance=1e6).fit(t).coefficients()["contested_logit"]
+    added = list(PLAYER_FEATURES + NETWORK_FEATURES)
+    assert large[added].abs().max() < 0.01 < small[added].abs().max()
+    assert large[list(MARKET_FEATURES)].abs().max() > 0.01
+
+
+def test_fit_needs_two_editions():
+    t = _table()
+    with pytest.raises(ValueError, match="two training editions"):
+        fit_player_war_model(t[t["auction_year"] == 2019])
+
+
+# ---------------------------------------------------------------------
+# Held-out predictions
+# ---------------------------------------------------------------------
+
+def test_hold_out_never_trains_on_the_held_out_or_report_edition():
+    train = pd.DataFrame({"auction_year": [2019, 2020, 2020, 2021], "x": range(4)})
+    train.attrs["player_feature_columns"] = ["x"]
+    report = pd.DataFrame({"auction_year": [2022], "x": [9]})
+    tr, va, enc, roles = hold_out((train, report, "enc", ["r"]), 2020)
+    assert sorted(tr["auction_year"].unique()) == [2019, 2021]
+    assert va["x"].tolist() == [1, 2]
+    assert tr.attrs == va.attrs == train.attrs and (enc, roles) == ("enc", ["r"])
+    for year in (2022, 2018):
+        with pytest.raises(ValueError, match="cannot hold out"):
+            hold_out((train, report, None, None), year)

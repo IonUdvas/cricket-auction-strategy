@@ -229,12 +229,21 @@ over. Three pieces deal with it:
 - **War-price model** (`valuation_model/war_model.py`). Price = base with
   probability 1 − p, else base · exp(N(m, s²)). p is a ridge logistic and
   (m, s) a ridge regression, on features known before the lot: base, the
-  edition's lowest-base Indian flag, overseas, mega, progress, eligible
+  edition's lowest-base Indian flag, overseas, progress, eligible
   teams, teams short of one of his roles, role scarcity, and how deep the
   second-richest interested purse goes. When the lookahead plans for a team,
   demand and purse come from its rivals only. `fit_war_model(frames,
   tag_table)` fits it on past replays; `backtest(table, year)` scores one
-  edition from a fit on the earlier ones.
+  edition from a fit on the earlier ones. The inputs are the same for every
+  edition; nothing tells the model a mega auction from a mini one.
+- **Player war model** (`valuation_model/player_war.py`). The same two
+  regressions with two more groups of inputs, the player's record (career
+  rates, age, last price, roles, venue fit) and what the valuation network
+  says about the lot (its top two team values, spread, and the chance and
+  size of a war in its simulated auction). The added groups carry their own
+  penalty, chosen by leaving out one training edition at a time. The
+  network's values on the training editions must come from fits that held
+  those editions out (`src/held_out.py`).
 - **War chest.** With `war_model` set, a later player who fills one of the
   team's open roles is planned at the `war_quantile` (0.8) of that mixture
   and everyone else at the median, so the plan keeps money back for the

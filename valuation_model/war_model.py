@@ -23,7 +23,6 @@ regression on the contested lots, both on features known before the lot:
                         the uncapped squad fillers, without relying on the
                         roster's capped flag (blank for 2018-2021)
     overseas
-    mega                a mega auction
     progress            how far through the auction the lot comes
     n_eligible          teams that could bid (slot, overseas room, purse)
     needy               eligible teams still short of one of his roles
@@ -35,6 +34,11 @@ regression on the contested lots, both on features known before the lot:
     has_rich2           at least two needy teams
     q1, q2 (optional)   log(top and second intrinsic value among eligible
                         teams / base), from the valuation network
+
+One specification for every edition: there is no mega/mini input. The
+tables still carry a `mega` column, for grouping and for an ablation with
+features=BASE_FEATURES + ("mega",). valuation_model/player_war.py adds the
+player's record and the valuation network's values.
 
 When the lookahead plans for team k, the demand and purse features are
 computed from k's RIVALS only (k's own demand does not raise the price
@@ -57,7 +61,7 @@ import pandas as pd
 
 
 BASE_FEATURES = (
-    "log_base", "min_base_indian", "overseas", "mega", "progress",
+    "log_base", "min_base_indian", "overseas", "progress",
     "n_eligible", "needy", "scarcity", "log_rich2", "has_rich2",
 )
 QUALITY_FEATURES = ("q1", "q2")
