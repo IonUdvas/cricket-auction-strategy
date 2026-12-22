@@ -146,6 +146,21 @@ def test_career_block_only_sees_the_past(deliveries):
     assert a == pytest.approx(b)
 
 
+def test_totals_are_carried_but_are_not_inputs(deliveries):
+    """The war model reads bat_runs and the rest; a missing column would reach
+    it as 0 runs from many balls."""
+    from input_creation_2.auction_dataset_utils import PlayerFeatureContext
+
+    ctx = object.__new__(PlayerFeatureContext)
+    ctx.career_block = CareerBlock(*_aggregators(deliveries))
+    ctx.person_by_player = {1: "bat", 2: "bowl"}
+    f = ctx.features_for(pd.DataFrame({"playerId": [1, 2, 3]}), "2023-01-01")
+    assert f.set_index("playerId").loc[1, ["bat_runs", "bat_balls"]].tolist() == [1800, 1200]
+    assert f.set_index("playerId").loc[2, "bowl_wickets"] == 40
+    inputs = ctx.feature_column_names(f)
+    assert "bat_runs" not in inputs and "bat_strike_rate" in inputs
+
+
 def test_career_block_groups(deliveries):
     al, ipl = _aggregators(deliveries)
     career = CareerBlock(al, groups=("career",)).row("bat", "2023-01-01")
@@ -225,6 +240,54 @@ def test_column_lasso_drops_noise_and_keeps_signal():
     assert set(cl.dropped_columns(model, names)["role"]) == {"r0", "r1", "r2"}
     # the team embedding is not an input column
     assert (model.intrinsic.team_embedding.weight - team).abs().max() < 1.0
+
+
+def test_team_shrink_needs_steady_evidence():
+    torch = pytest.importorskip("torch")
+    from valuation_model.models import ValuationModel
+    from valuation_model.team_shrink import attach_team_shrink, start_teams_equal
+
+    def gap(strength):
+        torch.manual_seed(0)
+        m = ValuationModel(player_dim=2, num_role_features=1, num_teams=2,
+                           team_state_dim=1, auction_state_dim=1)
+        start_teams_equal(m)
+        w = m.intrinsic.team_embedding.weight
+        assert w.abs().max() == 0
+        opt = torch.optim.Adam(m.parameters(), lr=0.01)
+        attach_team_shrink(opt, m, strength)
+        x, team = torch.randn(64, 2), torch.arange(64) % 2
+        for _ in range(100):
+            opt.zero_grad()
+            mu = m(x, torch.zeros(64, 1), team, torch.zeros(64, 1),
+                   torch.zeros(64, 1))["mu"].reshape(-1)
+            ((mu - 4 - 0.5 * team) ** 2).mean().backward()
+            opt.step()
+        return (w[1] - w[0]).norm().item()
+
+    free, held = gap(0), gap(20)
+    assert free > 0 and held < 0.5 * free
+
+
+def test_frozen_weights_are_not_shrunk():
+    torch = pytest.importorskip("torch")
+    from valuation_model.column_lasso import attach_column_lasso
+    from valuation_model.models import ValuationModel
+    from valuation_model.team_shrink import attach_team_shrink
+
+    m = ValuationModel(player_dim=2, num_role_features=1, num_teams=2,
+                       team_state_dim=1, auction_state_dim=1)
+    for p in m.intrinsic.parameters():
+        p.requires_grad_(False)
+    before = {k: v.clone() for k, v in m.intrinsic.state_dict().items()}
+    opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=0.01)
+    attach_team_shrink(opt, m, 10)
+    attach_column_lasso(opt, m, 1)
+    x = torch.randn(8, 2)
+    m(x, torch.zeros(8, 1), torch.arange(8) % 2, torch.ones(8, 1),
+      torch.ones(8, 1))["mu_effective"].sum().backward()
+    opt.step()
+    assert all(torch.equal(v, before[k]) for k, v in m.intrinsic.state_dict().items())
 
 
 def test_column_lasso_off_changes_nothing():

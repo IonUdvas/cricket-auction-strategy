@@ -91,7 +91,11 @@ player whose record is split over two CAPE spellings.
 | `data.career_stats` | `raw`, `shrunk` | `raw`: 121 totals and rates. An undefined rate is written as 0, so a batter who never bowled has the best economy there is. `shrunk`: one column per fact, each rate pulled to the league average by 120 balls, plus last-20-match form and the IPL record (`player_features/career_block.py`) |
 | `data.career_groups` | `null`, or some of `career`, `recent`, `ipl` | Which parts of the shrunk block to use |
 | `data.archetype_tags` | `static`, `as_of` | `static`: opener, finisher, death bowler and so on from `player_archetypes.csv`, one table made from everything known today. `as_of`: recomputed from the balls before each auction (`asof_tags.py`) |
+| `training.team_shrink` | 0 or more | How hard a team's name is held back. 0 is the old free embedding, which starts at random (`valuation_model/team_shrink.py`) |
 | `training.column_lasso` | 0 or more | Lets the network drop a column. Without it, a column with nothing to say keeps the random weights it started with (`valuation_model/column_lasso.py`) |
+
+Up to December 2026 the network was trained with `raw`, `static` and
+`team_shrink: 0`. The defaults are now `shrunk`, `as_of` and 10.
 
 Players are matched to their ball-by-ball record by `player_features/identity.py`.
 It needs `player_crosswalk.parquet` in the ball-by-ball folder (written by

@@ -50,8 +50,11 @@ def input_weights(model):
 
 @torch.no_grad()
 def shrink_columns(model, amount):
-    """One proximal step: every input column's weights lose `amount` of norm."""
+    """One proximal step: every input column's weights lose `amount` of norm.
+    Frozen weights (the joint model's fine-tuning) are left as they are."""
     for _, w, start, n in input_weights(model):
+        if not w.requires_grad:
+            continue
         block = w[:, start:start + n]
         norm = block.norm(dim=0, keepdim=True)
         block.mul_((1.0 - amount / norm.clamp_min(1e-12)).clamp_min(0.0))

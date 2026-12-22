@@ -3,7 +3,7 @@ import os
 import numpy as np
 import pandas as pd
 from input_creation_2.player_features.player_features import PlayerStatsAggregator, PlayerFeatureBuilder
-from input_creation_2.player_features.career_block import CareerBlock, IPL
+from input_creation_2.player_features.career_block import CareerBlock, IPL, TOTALS
 from input_creation_2.player_features.identity import PlayerIdentityResolver
 from input_creation_2.player_features.squad_index import PlayerActivity, SquadIndex
 from input_creation_2.player_features.delivery_loader import load_deliveries
@@ -177,7 +177,8 @@ class PlayerFeatureContext:
         roster = player_df[["playerId"]].drop_duplicates()
         people = [self.person_by_player.get(p) for p in roster["playerId"]]
         if self.career_block is not None:
-            rows = [self.career_block.row(p, auction_date) for p in people]
+            rows = [{**self.career_block.row(p, auction_date),
+                     **self.career_block.totals(p, auction_date)} for p in people]
         else:
             rows = [
                 self.builder.flatten(
@@ -187,14 +188,19 @@ class PlayerFeatureContext:
         features = pd.DataFrame(rows)
         features.insert(0, "playerId", roster["playerId"].to_numpy())
 
+        if self.career_block is not None:
+            features.attrs["not_inputs"] = tuple(TOTALS)
+
         assert len(features) == len(roster), "feature table lost or gained rows"
         assert features["playerId"].is_unique, "duplicate playerId in features"
         return features
 
     @staticmethod
     def feature_column_names(features):
-        """The numeric block only -- never the join keys."""
-        return [c for c in features.columns if c not in ("playerId", "playerName")]
+        """The numeric block only -- never the join keys, nor totals that are
+        carried for the war model alone."""
+        skip = ("playerId", "playerName", *features.attrs.get("not_inputs", ()))
+        return [c for c in features.columns if c not in skip]
 
 class LabelEncoder:
 

@@ -44,6 +44,16 @@ IPL = "Indian Premier League"
 
 GROUPS = ("career", "recent", "ipl")
 
+# Plain totals.  They stay on the frame under the names the 121-column block
+# uses, because the war model computes its own rates from them and the build
+# checks that they never fall from one auction to the next.  They are not
+# network inputs.
+TOTALS = {
+    "bat_runs": ("batting", "runs"), "bat_fours": ("batting", "fours"),
+    "bat_sixes": ("batting", "sixes"), "bat_outs": ("batting", "outs"),
+    "bowl_runs": ("bowling", "runs"), "bowl_wickets": ("bowling", "wickets"),
+}
+
 
 def _league_index(innings, quantities):
     """Running totals over everybody, by date."""
@@ -91,6 +101,11 @@ class CareerBlock:
         wpb = self._shrunk(b["wickets"], b["balls"], L["wickets"], L["balls"])
         out[f"{prefix}_economy"] = 6.0 * rpb
         out[f"{prefix}_wickets_per_24"] = 24.0 * wpb
+
+    def totals(self, person_id, as_of_date):
+        """The TOTALS of one player, for the frame but not for the network."""
+        s = self.all.get_player_stats(person_id, as_of_date, None)
+        return {c: float(s[side]["raw"][k]) for c, (side, k) in TOTALS.items()}
 
     def row(self, person_id, as_of_date):
         ts = pd.Timestamp(as_of_date).to_datetime64()

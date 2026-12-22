@@ -182,14 +182,14 @@ data:
   # the league average by 120 balls, plus last-20-match form and the IPL
   # record (input_creation_2/player_features/career_block.py).
   # career_groups picks among career, recent and ipl; null = all three.
-  career_stats: raw
+  career_stats: shrunk
   career_groups: null
 
   # Opener, finisher, death bowler and the other performance tags.
   # static: player_archetypes.csv, one table built from everything known
   # today, used for every auction back to 2018. as_of: recomputed from
   # the balls bowled before each auction (input_creation_2/asof_tags.py).
-  archetype_tags: static
+  archetype_tags: as_of
 
   # Home-venue Impact: how good a player is at grounds like the BIDDING
   # team's home grounds, from the venue-impact feed notebook. Adds six
@@ -282,8 +282,18 @@ training:
   # random weights it was born with, and the weight decay above is too
   # small to change that. After each step every column's weights lose
   # learning_rate x column_lasso of their norm; a column the data does not
-  # defend reaches exactly 0. 0 turns it off.
+  # defend reaches exactly 0. 0 turns it off, the default: with 1 the held-
+  # out likelihood was no better and the price error 0.007 higher on
+  # 2022-2024. Use it to see which columns the network can do without.
   column_lasso: 0.0
+
+  # How hard a team's name is held back (valuation_model/team_shrink.py).
+  # 0: embeddings start at random and are free, as before. Above 0: all
+  # teams start identical and keep an effect only as far as their bids
+  # keep asking for one. Purse, squad and needs are not affected.
+  # 10 was chosen on the 2022-2024 auctions: same held-out likelihood, and
+  # the markdown for KKR's name alone falls from a third to a tenth.
+  team_shrink: 10.0
 
   # VERIFIED FIX. These three keys existed here and were never passed
   # to train(), which has accepted them since it was written. The

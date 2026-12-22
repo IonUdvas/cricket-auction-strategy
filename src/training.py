@@ -40,6 +40,7 @@ from valuation_model.losses import *
 from valuation_model.training import *
 from valuation_model.column_lasso import attach_column_lasso
 from valuation_model.scaling import fit_scalers
+from valuation_model.team_shrink import attach_team_shrink, start_teams_equal
 from valuation_model.batching import (
     LotBatchSampler,
     batched_loader,
@@ -209,6 +210,7 @@ def build_optimizer(model, cfg=None):
         lr=cfg.get("learning_rate", 3e-4),
     )
     attach_column_lasso(optimizer, model, cfg.get("column_lasso") or 0.0)
+    attach_team_shrink(optimizer, model, cfg.get("team_shrink") or 0.0)
     return optimizer
 
 
@@ -827,6 +829,8 @@ def run_training_pipeline(
     config["model"].update(dims)
 
     model = ValuationModel.from_config(config, dims)
+    if (config.get("training") or {}).get("team_shrink"):
+        start_teams_equal(model)
 
     for name, p in model.named_parameters():
         if not torch.isfinite(p).all():
@@ -1373,6 +1377,8 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     config["model"].update(dims)
 
     model = ValuationModel.from_config(config, dims)
+    if (config.get("training") or {}).get("team_shrink"):
+        start_teams_equal(model)
 
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_rows = len(train_dataset)
