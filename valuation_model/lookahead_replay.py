@@ -55,6 +55,7 @@ import pandas as pd
 from dataclasses import replace
 
 from input_creation_2.archetypes import ARCHETYPE_TARGETS, tags_for
+from input_creation_2.auction_order import AUCTION_PAID_STATUSES
 from valuation_model.lookahead import (
     NUM_ROLES,
     ROLES,
@@ -66,6 +67,11 @@ from valuation_model.lookahead import (
     reservation_price,
     risk_adjusted_value,
 )
+
+
+def is_sold(status):
+    """Whether each auctionStatus is a sale. A right-to-match purchase is one."""
+    return status.astype(str).str.strip().str.upper().isin(AUCTION_PAID_STATUSES)
 
 
 REQUIRED_COLUMNS = (
@@ -261,8 +267,7 @@ class EditionArrays:
         self.price = (pd.to_numeric(lot_rows["auctionPrice"], errors="coerce")
                       .to_numpy(float) if "auctionPrice" in f else np.full(L, np.nan))
         if "auctionStatus" in f:
-            self.sold = (lot_rows["auctionStatus"].astype(str).str.lower()
-                         .eq("sold").to_numpy())
+            self.sold = is_sold(lot_rows["auctionStatus"]).to_numpy()
         else:
             self.sold = np.isfinite(self.price)
 
@@ -652,8 +657,7 @@ def _actuals(frame):
                .rename(columns={"team": "buyer"}),
         on="auction_order", how="left")
     if status is not None:
-        lots["sold"] = lots["auction_order"].map(
-            status.astype(str).str.lower().eq("sold"))
+        lots["sold"] = lots["auction_order"].map(is_sold(status))
     else:
         lots["sold"] = lots["buyer"].notna()
     return lots
