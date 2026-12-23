@@ -23,7 +23,6 @@ regression on the contested lots, both on features known before the lot:
                         the uncapped squad fillers, without relying on the
                         roster's capped flag (blank for 2018-2021)
     overseas
-    mega                a mega auction
     progress            how far through the auction the lot comes
     n_eligible          teams that could bid (slot, overseas room, purse)
     needy               eligible teams still short of one of his roles
@@ -35,6 +34,11 @@ regression on the contested lots, both on features known before the lot:
     has_rich2           at least two needy teams
     q1, q2 (optional)   log(top and second intrinsic value among eligible
                         teams / base), from the valuation network
+
+One specification for every edition: there is no mega/mini input. The
+tables still carry a `mega` column, for grouping and for an ablation with
+features=BASE_FEATURES + ("mega",). valuation_model/player_war.py adds the
+player's record and the valuation network's values.
 
 When the lookahead plans for team k, the demand and purse features are
 computed from k's RIVALS only (k's own demand does not raise the price
@@ -57,7 +61,7 @@ import pandas as pd
 
 
 BASE_FEATURES = (
-    "log_base", "min_base_indian", "overseas", "mega", "progress",
+    "log_base", "min_base_indian", "overseas", "progress",
     "n_eligible", "needy", "scarcity", "log_rich2", "has_rich2",
 )
 QUALITY_FEATURES = ("q1", "q2")
@@ -166,13 +170,37 @@ def training_table(arrays, mega=False, use_quality=False):
     return feats
 
 
+def tag_tables_by_edition(frame):
+    """
+    {auction_year: archetype tag table} from the role12_* columns the
+    replay writes. With data.archetype_tags as_of a player's tags change
+    from one auction to the next, so one table for all of them would give
+    the older auctions tags from the future.
+    """
+    from input_creation_2.archetypes import ARCHETYPES
+
+    columns = [f"role12_{a}" for a in ARCHETYPES]
+    out = {}
+    for year, g in frame.groupby("auction_year"):
+        t = g.drop_duplicates("playerId").set_index("playerId")[columns]
+        t.columns = list(ARCHETYPES)
+        out[year] = t.astype(float) > 0.5
+    return out
+
+
+def edition_tags(tag_table, year):
+    """The tag table for one edition, from one table for all or {year: table}."""
+    return tag_table[year] if isinstance(tag_table, dict) else tag_table
+
+
 def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
                        use_quality=False, **array_kwargs):
     """
     training_table() for several editions. `frames` is one DataFrame with
     an auction_year column (split by edition) or {year: frame}. Each
     frame needs the replay's team-state columns and the outcomes
-    (auctionPrice, and auctionStatus if it has one).
+    (auctionPrice, and auctionStatus if it has one). `tag_table` is one
+    table for every edition or {year: table} (tag_tables_by_edition).
     """
     from valuation_model.lookahead_replay import EditionArrays
 
@@ -181,7 +209,7 @@ def war_training_table(frames, tag_table, mega_years=MEGA_AUCTION_SEASONS,
                   if "auction_year" in frames.columns else {None: frames})
     tables = []
     for year in sorted(frames, key=lambda y: (y is None, y)):
-        arr = EditionArrays(frames[year], tag_table, **array_kwargs)
+        arr = EditionArrays(frames[year], edition_tags(tag_table, year), **array_kwargs)
         t = training_table(arr, mega=year in mega_years, use_quality=use_quality)
         if year is not None:
             t["auction_year"] = year

@@ -670,10 +670,14 @@ def test_calibration_helpers():
 
 def test_tag_table_from_role12_columns():
     from src.joint_training import tag_table_from_frames
-    f = _toy_frame(n_lots=13)
-    t = tag_table_from_frames(f)
+    f = _toy_frame(n_lots=13).assign(auction_year=2022)
+    later = f.assign(auction_year=2023, **{f"role12_{a}": 0 for a in ARCHETYPES})
+    tables = tag_table_from_frames(f, later)
+    assert sorted(tables) == [2022, 2023]
+    t = tables[2022]
     assert list(t.columns) == list(ARCHETYPES)
     assert t.loc[f["playerId"].iloc[0]].sum() == 1
+    assert not tables[2023].any().any()     # a player's tags can change
     assert tag_table_from_frames(f.drop(columns=["role12_opener"])) is None
 
 
