@@ -25,6 +25,7 @@ from valuation_model.lookahead import (
 from valuation_model.lookahead_replay import (
     EditionArrays,
     WarPricer,
+    is_sold,
     run_lookahead,
     team_params,
 )
@@ -209,6 +210,18 @@ def test_lot_features_read_only_the_current_state():
         noisy.loc[later, f"{a}_needed"] = rng.integers(0, 3, later.sum())
     after = lot_features(EditionArrays(noisy, tags), 10, np.arange(10, 40))
     pd.testing.assert_frame_equal(before, after)
+
+
+def test_a_right_to_match_sale_counts_as_sold():
+    frame = _edition(n_lots=30, seed=11).assign(auction_year=2025)
+    tags = _tag_table(frame["playerId"].nunique())
+    want = war_training_table({2025: frame}, tags)
+    lot = want.loc[want["contested"] > 0, "auction_order"].iloc[0]
+    rtm = frame.assign(auctionStatus=frame["auctionStatus"].mask(
+        frame["auction_order"] == lot, "RTM"))
+    pd.testing.assert_frame_equal(war_training_table({2025: rtm}, tags), want)
+    assert list(is_sold(pd.Series(["SOLD", "RTM", "UNSOLD", "RETAINED"]))) == [
+        True, True, False, False]
 
 
 def test_war_training_table_records_outcomes_per_edition():
