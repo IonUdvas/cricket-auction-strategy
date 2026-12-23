@@ -39,6 +39,12 @@ included: a network that trained on an edition has seen its prices, so its
 values there look better than they will on the next auction.
 src/held_out.py makes them, one fit per earlier edition with that edition
 held out.
+
+NetworkFirstModel turns the order round: the network sets the price, and the
+market moves it. It starts from the network's own chance and size of a war
+and fits only corrections to them; the forecast for a sold lot
+(network_first_forecast) is the network's price, raised where the corrected
+model expects more. PlayerWarModel uses the network as one input of many.
 """
 
 from __future__ import annotations
@@ -53,6 +59,7 @@ from valuation_model.war_model import (
     _ridge_logistic,
     _ridge_ols,
     tag_tables_by_edition,
+    two_part_forecast,
     war_training_table,
 )
 
@@ -69,6 +76,10 @@ PLAYER_FEATURES = (
 )
 NETWORK_FEATURES = ("nn_top1", "nn_top2", "nn_sigma", "nn_tau",
                     "nn_war_logit", "nn_war_size")
+# The network's own price for the lot, log(price / base): the median of its
+# simulated auction. NetworkFirstModel starts from it; it is not an input of
+# PlayerWarModel.
+NETWORK_PRICE = "nn_price"
 
 LOT = ["auction_year", "auction_order"]
 PENALTIES = (3.0, 10.0, 30.0, 100.0, 300.0, 1000.0)
@@ -145,7 +156,8 @@ def network_features(predictions, n_draws=2000):
     any, basePrice and the team state), over the teams that could bid. The
     last two come from simulating the lot with the network's own values:
     among the draws in which it sells, the log odds that two teams pass
-    base, and the median log(price / base) when they do. Draws are seeded
+    base, and the median log(price / base) when they do. NETWORK_PRICE is
+    the median log(price / base) over all of those draws. Draws are seeded
     per lot. Outcomes are not read.
     """
     from valuation_model.lookahead_backtest import eligible_rows
@@ -171,8 +183,10 @@ def network_features(predictions, n_draws=2000):
                      "nn_top1": best[0], "nn_top2": best[min(1, len(best) - 1)],
                      "nn_sigma": sigma.mean(), "nn_tau": tau,
                      "nn_war_logit": np.log(chance / (1 - chance)),
-                     "nn_war_size": float(np.median(war)) if len(war) >= 10 else 0.0})
-    return pd.DataFrame(rows, columns=LOT + list(NETWORK_FEATURES))
+                     "nn_war_size": float(np.median(war)) if len(war) >= 10 else 0.0,
+                     NETWORK_PRICE: (float(np.median(np.maximum(second, 0.0)))
+                                     if sells.any() else 0.0)})
+    return pd.DataFrame(rows, columns=LOT + list(NETWORK_FEATURES) + [NETWORK_PRICE])
 
 
 def mean_network_features(predictions, n_draws=2000):
@@ -215,7 +229,7 @@ def player_war_table(frame, tag_table=None, network=None, **array_kwargs):
     t[SO_FAR_FEATURES[0]] = share_contested_so_far(t)
     if network is not None:
         t = t.merge(network, on=LOT, how="left", validate="one_to_one")
-        nn = list(NETWORK_FEATURES)
+        nn = [c for c in (*NETWORK_FEATURES, NETWORK_PRICE) if c in t.columns]
         missing = t.loc[t["sold"] > 0, nn].isna().any(axis=1)
         if missing.any():
             raise ValueError(f"no network predictions for {int(missing.sum())} sold "
@@ -382,3 +396,117 @@ def fit_player_war_model(table, features=None, learn_from_unsold=True,
             size[j] += ((m["mult_mean"] - held["log_multiple"]) ** 2).sum()
     return model(penalties[int(chance.argmin())],
                  penalties[int(size.argmin())]).fit(table)
+
+
+########################################################################
+# The network first
+########################################################################
+
+
+def _offset_logistic(x, y, offset, penalty, iters=60):
+    w = np.zeros(x.shape[1])
+    for _ in range(iters):
+        p = 1.0 / (1.0 + np.exp(-np.clip(offset + x @ w, -30, 30)))
+        h = (x * (p * (1 - p))[:, None]).T @ x + np.diag(penalty)
+        step = np.linalg.solve(h + 1e-9 * np.eye(len(w)),
+                               x.T @ (p - y) + penalty * w)
+        w -= step
+        if np.max(np.abs(step)) < 1e-8:
+            break
+    return w
+
+
+@dataclass
+class NetworkFirstModel:
+    """
+    The network's chance and size of a war, plus corrections:
+
+        logit(p) = nn_war_logit + a0 + a1 z(nn_war_logit) + a . z(market)
+        m        = nn_war_size  + b0 + b1 z(nn_war_size)  + b . z(market)
+
+    fitted on sold lots (p) and contested lots (m). The corrections are
+    penalised towards zero, so where past auctions say nothing the network's
+    own answer stands: l2 on the network's rescaling, l2_chance and l2_size
+    on the market inputs, none on the intercepts. Same predict() columns as
+    WarModel.
+    """
+    corrections: tuple = MARKET_FEATURES + SO_FAR_FEATURES
+    l2: float = 1.0
+    l2_chance: float = 10.0
+    l2_size: float = 30.0
+    chance_moments_: tuple = field(default=None, repr=False)
+    size_moments_: tuple = field(default=None, repr=False)
+    w_chance_: np.ndarray = field(default=None, repr=False)
+    w_size_: np.ndarray = field(default=None, repr=False)
+    sd_mult_: float = None
+
+    def _x(self, table, anchor, moments):
+        z = _design(table, (anchor, *self.corrections), *moments)
+        return np.hstack([np.ones((len(z), 1)), z])
+
+    def fit(self, table):
+        def penalty(value):
+            return np.r_[1e-6, self.l2, np.full(len(self.corrections), value)]
+
+        sold = table[table["sold"] > 0]
+        war = sold[sold["contested"] > 0]
+        if len(war) < 20:
+            raise ValueError("too few contested lots to fit the size of a war")
+        self.chance_moments_ = _moments(sold, ("nn_war_logit", *self.corrections))
+        self.w_chance_ = _offset_logistic(
+            self._x(sold, "nn_war_logit", self.chance_moments_),
+            sold["contested"].to_numpy(float), sold["nn_war_logit"].to_numpy(float),
+            penalty(self.l2_chance))
+        self.size_moments_ = _moments(war, ("nn_war_size", *self.corrections))
+        x = self._x(war, "nn_war_size", self.size_moments_)
+        gap = (war["log_multiple"] - war["nn_war_size"]).to_numpy(float)
+        self.w_size_ = np.linalg.solve(x.T @ x + np.diag(penalty(self.l2_size)),
+                                       x.T @ gap)
+        self.sd_mult_ = float(np.sqrt(np.mean((gap - x @ self.w_size_) ** 2)))
+        return self
+
+    def predict(self, table):
+        z = (table["nn_war_logit"].to_numpy(float)
+             + self._x(table, "nn_war_logit", self.chance_moments_) @ self.w_chance_)
+        m = (table["nn_war_size"].to_numpy(float)
+             + self._x(table, "nn_war_size", self.size_moments_) @ self.w_size_)
+        return pd.DataFrame({"p_contested": 1.0 / (1.0 + np.exp(-np.clip(z, -30, 30))),
+                             "mult_mean": m,
+                             "mult_sd": np.full(len(table), self.sd_mult_)},
+                            index=table.index)
+
+
+def fit_network_first_model(table, corrections=MARKET_FEATURES + SO_FAR_FEATURES,
+                            penalties=(1.0, *PENALTIES)):
+    """
+    NetworkFirstModel on player_war_table rows, the penalties on its
+    corrections chosen by leaving out one edition of `table` at a time.
+    """
+    years = sorted(table["auction_year"].unique())
+    if len(years) < 2:
+        raise ValueError("choosing the penalties needs two training editions")
+    chance, size = np.zeros(len(penalties)), np.zeros(len(penalties))
+    for j, penalty in enumerate(penalties):
+        for year in years:
+            held = table[(table["auction_year"] == year) & (table["sold"] > 0)]
+            m = NetworkFirstModel(tuple(corrections), l2_chance=penalty,
+                                  l2_size=penalty).fit(
+                table[table["auction_year"] != year]).predict(held)
+            chance[j] += _log_loss(m["p_contested"], held["contested"]).sum()
+            size[j] += ((m["mult_mean"] - held["log_multiple"]) ** 2).sum()
+    return NetworkFirstModel(tuple(corrections),
+                             l2_chance=penalties[int(chance.argmin())],
+                             l2_size=penalties[int(size.argmin())]).fit(table)
+
+
+def network_first_forecast(model, table, quantile=0.8):
+    """
+    two_part_forecast of a NetworkFirstModel, with the network's own price
+    (network_price) as the floor of the point forecast: price_median is the
+    larger of the two, and `raised` says where the model raised it.
+    """
+    out = two_part_forecast(model, table, quantile)
+    out["network_price"] = out["base"] * np.exp(table[NETWORK_PRICE].to_numpy(float))
+    out["raised"] = out["price_median"] > out["network_price"] * (1 + 1e-9)
+    out["price_median"] = np.maximum(out["price_median"], out["network_price"])
+    return out

@@ -17,12 +17,16 @@ from src.held_out import hold_out
 from valuation_model.player_war import (
     MARKET_FEATURES,
     NETWORK_FEATURES,
+    NETWORK_PRICE,
     PLAYER_FEATURES,
     PLAYER_ROLES,
+    NetworkFirstModel,
     PlayerWarModel,
+    fit_network_first_model,
     fit_player_war_model,
     mean_network_features,
     network_features,
+    network_first_forecast,
     player_features,
     player_war_table,
     share_contested_so_far,
@@ -259,3 +263,55 @@ def test_hold_out_never_trains_on_the_held_out_or_report_edition():
     for year in (2022, 2018):
         with pytest.raises(ValueError, match="cannot hold out"):
             hold_out((train, report, None, None), year)
+
+
+# ---------------------------------------------------------------------
+# The network first
+# ---------------------------------------------------------------------
+
+def _network_table(seed=0):
+    """Lots that behave as the network says, plus a market effect of `needy`."""
+    t = _table(seed=seed, player_effect=0.0)
+    rng = np.random.default_rng(seed + 1)
+    p = 1 / (1 + np.exp(-(t["nn_war_logit"] + 1.5 * t["needy"])))
+    t["contested"] = (rng.random(len(t)) < p).astype(float)
+    t["nn_war_size"] = 0.6 + 0.2 * t["nn_war_size"]
+    size = t["nn_war_size"] + 0.5 + 0.1 * rng.standard_normal(len(t))
+    t["log_multiple"] = np.where(t["contested"] > 0, size, np.nan)
+    t[NETWORK_PRICE] = np.where(t["nn_war_logit"] > 0, 0.5 * t["nn_war_size"], 0.0)
+    return t
+
+
+def test_without_evidence_the_networks_answer_stands():
+    t = _network_table()
+    m = NetworkFirstModel(l2=1e9, l2_chance=1e9, l2_size=1e9).fit(t)
+    m.w_chance_[0] = m.w_size_[0] = 0.0
+    out = m.predict(t)
+    np.testing.assert_allclose(np.log(out["p_contested"] / (1 - out["p_contested"])),
+                               t["nn_war_logit"], atol=1e-4)
+    np.testing.assert_allclose(out["mult_mean"], t["nn_war_size"], atol=1e-4)
+
+
+def test_corrections_learn_what_the_network_misses():
+    m = fit_network_first_model(_network_table())
+    names = ("intercept", "network", *m.corrections)
+    chance = dict(zip(names, m.w_chance_))
+    assert chance["needy"] > 1.0 and abs(chance["network"]) < 0.4
+    assert m.w_size_[0] == pytest.approx(0.5, abs=0.05)
+
+
+def test_the_forecast_never_goes_below_the_networks_price():
+    t = _network_table()
+    out = network_first_forecast(fit_network_first_model(t), t)
+    assert (out["price_median"] >= out["network_price"] - 1e-9).all()
+    assert out["raised"].any() and not out["raised"].all()
+    np.testing.assert_allclose(out.loc[~out["raised"], "price_median"],
+                               out.loc[~out["raised"], "network_price"])
+
+
+def test_network_price_is_the_median_of_the_simulated_auction():
+    low = network_features(_predictions([-2.0, -2.0, -2.0]))[NETWORK_PRICE][0]
+    high = network_features(_predictions([3.0, 3.0, -2.0]))[NETWORK_PRICE][0]
+    assert low == 0.0                                   # one bidder at most: base
+    assert high == pytest.approx(2.7, abs=0.15)         # the lower of two near 3
+    assert NETWORK_PRICE not in PlayerWarModel().features
