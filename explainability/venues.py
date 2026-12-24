@@ -47,7 +47,7 @@ def place(v,c):
 u=g.groupby('match_id').venue.first(); u=pd.Series({m:place(x,city.get(m)) for m,x in u.items()}); g['ground']=g.match_id.map(u); g['runs']=pd.to_numeric(g.runs_batter,errors='coerce').fillna(0); m=g.groupby('match_id').agg(rs=('runs','sum'),n=('runs','size')); g['rs'],g['n']=g.match_id.map(m.rs),g.match_id.map(m.n)
 cut=impact.groupby('auction_year').cutoff.first().map(pd.Timestamp); g['year']=0
 for y,c in cut.items(): g.loc[(g.match_date>c)&(g.match_date<c+pd.Timedelta(days=330)),'year']=y
-g=g[(g.year>0)&g.ground.notna()]; print(f'\n4. IPL balls after each auction matched to a ground in the feed: {len(g):,} of the seasons {sorted(g.year.unique())}'); R=[]
+g=g[(g.year>0)&g.ground.notna()]; print(f'\n4. IPL balls after each auction matched to a ground in the feed: {len(g):,} of the seasons {int(g.year.min())} to {int(g.year.max())}'); R=[]
 for k,who,sg in(('bat','striker_id',1),('bowl','bowler_id',-1)):
     a=g.groupby(['year',who,'ground','match_id']).agg(r=('runs','sum'),b=('runs','size'),rs=('rs','first'),n=('n','first')).reset_index(); a['player']=a[who].map(names); a=a.dropna(subset=['player']); a['y']=sg*(a.r/a.b-(a.rs-a.r)/(a.n-a.b).clip(lower=1))       # against the rest of the same match, so the ground itself cancels
     a=a.merge(impact[impact.role==k][['auction_year','player','venue','rating','fit']],left_on=['year','player','ground'],right_on=['auction_year','player','venue']); c=sm.add_constant(a[['rating','fit']]/a[['rating','fit']].std()); r=sm.WLS(a.y,c,weights=a.b).fit(cov_type='cluster',cov_kwds={'groups':pd.factorize(a.player)[0]})

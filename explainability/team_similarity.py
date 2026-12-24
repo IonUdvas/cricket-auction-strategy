@@ -73,7 +73,7 @@ LV=pd.DataFrame(LV).round(3); LV.to_csv(T_+'team_name_and_real_bids.csv',index=F
 import matplotlib; matplotlib.use('Agg'); import matplotlib.pyplot as plt; from matplotlib.colors import LinearSegmentedColormap; from figures import BLUE,INK,INK2,C as COL,L as LAB,save
 cm=LinearSegmentedColormap.from_list('b',['#f4f7fd',BLUE]); f,ax=plt.subplots(1,2,figsize=(7.2,3.6),gridspec_kw={'wspace':.22}); top=max(pct(FIG[y][1]).max() for y in FIG)
 for x,y in zip(ax,(2025,2026)):
-    t,D=FIG[y]; o=leaves_list(linkage(D[up],'average',optimal_ordering=True)); Z=pct(D[np.ix_(o,o)]); im=x.imshow(np.where(np.eye(10)>0,np.nan,Z),cmap=cm,vmin=0,vmax=top); x.set_xticks(range(10),[t[i] for i in o],fontsize=6.8); x.set_yticks(range(10),[t[i] for i in o],fontsize=7.5); x.grid(False); x.tick_params(length=0); x.set_title(LAB[y],fontsize=8.5,loc='left')
+    t,D=FIG[y]; o=leaves_list(linkage(D[up],'average',optimal_ordering=True)); Z=pct(D[np.ix_(o,o)]); im=x.imshow(np.where(np.eye(10)>0,np.nan,Z),cmap=cm,vmin=0,vmax=top); x.set_xticks(range(10),[t[i] for i in o],fontsize=6.8,rotation=90); x.set_yticks(range(10),[t[i] for i in o],fontsize=7.5); x.grid(False); x.tick_params(length=0); x.set_title(LAB[y],fontsize=8.5,loc='left')
     for s in x.spines.values(): s.set_visible(False)
     for i in range(10):
         for j in range(10):
