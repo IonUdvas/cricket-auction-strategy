@@ -123,7 +123,7 @@ class AuctionReplayEngine:
         overseas_limit=8,
         archetype_df=None,
         bid_increment=None,
-        ineligible_never_bidders="raise_bound",
+        ineligible_never_bidders="drop",
         min_squad_size=None,
         slot_reserve_price=None,
         winner_upper="max_bid",
@@ -137,15 +137,22 @@ class AuctionReplayEngine:
             is below N + step, not below N (review finding M10). Build it
             with input_creation_2.bid_increments.increment_fn(). None
             keeps the bound at N.
-        ineligible_never_bidders : "raise_bound" or "base_price".
+        ineligible_never_bidders : "drop", "raise_bound" or "base_price".
             A team that never bid on a lot gets (0.01, basePrice): "not
             interested at the opening price". That is only evidence when
             the team COULD bid. One with no squad slot, at the overseas
-            cap, or holding less than the base price could not, so under
-            "raise_bound" its upper bound is the sale price on a sold lot
-            (all its silence shows is that it did not pay more) and the
-            row is dropped on an unsold lot, where no higher bound exists
-            (review finding H1). "base_price" is the old behaviour.
+            cap, or without the money for the base price could not, and
+            its silence says nothing about its value (review finding H1).
+            "drop" gives it no label ("unknown"), sold or unsold: what
+            kept it out is its squad and purse before the lot, which the
+            model is given, so leaving the row out does not bias the fit.
+            "raise_bound" is the earlier rule: (0.01, sale price) on a
+            sold lot, dropped on an unsold one. That bound is false for
+            a team that would have outbid the buyer. "base_price" is the
+            original (0.01, basePrice) for every never-bidder.
+
+            Whatever the rule, every row carries could_bid (metadata,
+            never a feature): False for these teams, True otherwise.
         min_squad_size : int or None.
             The minimum squad a team must finish with (18 in the IPL).
             A team must keep enough money to fill its remaining minimum
@@ -211,9 +218,9 @@ class AuctionReplayEngine:
                 f"winner_upper must be 'max_bid', 'multiple' or 'split', got "
                 f"{winner_upper!r}"
             )
-        if ineligible_never_bidders not in ("raise_bound", "base_price"):
+        if ineligible_never_bidders not in ("drop", "raise_bound", "base_price"):
             raise ValueError(
-                f"ineligible_never_bidders must be 'raise_bound' or "
+                f"ineligible_never_bidders must be 'drop', 'raise_bound' or "
                 f"'base_price', got {ineligible_never_bidders!r}"
             )
 
@@ -1029,20 +1036,21 @@ class AuctionReplayEngine:
                "observation_type": "left"}
 
         why = self._ineligibility(team, player)
+        row["could_bid"] = why is None
         if why is None or self.ineligible_never_bidders == "base_price":
             return row
 
         self.diagnostics["ineligible_never_bidder"].append(
             (player["playerId"], player["playerName"], team, why)
         )
-        if pd.notna(upper_if_ineligible) and (
+        if self.ineligible_never_bidders == "raise_bound" and pd.notna(
+                upper_if_ineligible) and (
                 pd.isna(base_price) or upper_if_ineligible > base_price):
             row["upper"] = float(upper_if_ineligible)
             return row
-        # Unsold lot: nothing above the base price was ever asked, so
-        # there is no bound to give.
+        # No bound to give: the team could not have shown its value.
         return {"lower": np.nan, "upper": np.nan, "winner": False,
-                "observation_type": "unknown"}
+                "observation_type": "unknown", "could_bid": False}
 
     def _summary_sold(
         self,
@@ -1447,6 +1455,9 @@ class AuctionReplayEngine:
                     getattr(self, "winner_upper", None) != "split"
                     and interval.get("observation_type") == "right",
                 )),
+                # False: a never-bidder with no slot, overseas room or
+                # money for the base price (_never_bidder).
+                "could_bid": bool(interval.pop("could_bid", True)),
             }
             if self.archetype_tags is not None:
                 for tag in ARCHETYPES:

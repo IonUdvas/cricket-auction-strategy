@@ -246,8 +246,14 @@ def policy_table(frame, tag_table, teams=None, policies=POLICIES, **kwargs):
 
 
 def eligible_rows(frame):
-    """The master notebook's rule: a never-bidder whose upper bound is
-    above base could not bid (no slot, overseas room or purse)."""
+    """
+    Which rows are teams that could bid. Read from could_bid when the
+    frame has it. Frames saved before that column fall back to the label:
+    a never-bidder whose upper bound is above base could not bid (no
+    slot, overseas room or purse).
+    """
+    if "could_bid" in frame.columns:
+        return frame["could_bid"].astype(bool).to_numpy()
     base = frame["basePrice"].to_numpy(float)
     up = frame["upper_bid"].to_numpy(float) if "upper_bid" in frame else np.full(len(frame), np.inf)
     never = (frame["observation_type"].to_numpy() == "left") if "observation_type" in frame \

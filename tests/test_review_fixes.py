@@ -81,7 +81,7 @@ def _fake_engine(teams, state, bid_df, **kw):
     e.archetype_tags = None
     e.diagnostics = defaultdict(list)
     e.bid_increment = kw.get("bid_increment")
-    e.ineligible_never_bidders = kw.get("ineligible_never_bidders", "raise_bound")
+    e.ineligible_never_bidders = kw.get("ineligible_never_bidders", "drop")
     return e
 
 
@@ -202,26 +202,47 @@ def test_H1_team_that_could_bid_keeps_base_price_bound():
     s = e._build_bid_summary(player)
     assert (s["C"]["lower"], s["C"]["upper"], s["C"]["observation_type"]) == (
         0.01, 20.0, "left")
+    assert s["C"]["could_bid"] is True
 
 
 @pytest.mark.parametrize("state, reason", [
     (dict(remaining_slots=0), "no_squad_slot"),
     (dict(remaining_purse=10.0), "purse_below_base"),
 ])
-def test_H1_team_that_could_not_bid_gets_the_price_as_bound(state, reason):
+def test_H1_team_that_could_not_bid_gets_no_label(state, reason):
     player, ladder = _sold_lot()
-    e = _fake_engine("ABC", {"A": _state(), "B": _state(), "C": _state(**state)},
-                     ladder)
+    states = {"A": _state(), "B": _state(), "C": _state(**state)}
+    e = _fake_engine("ABC", states, ladder)
+    s = e._build_bid_summary(player)
+    assert s["C"]["observation_type"] == "unknown"
+    assert math.isnan(s["C"]["lower"]) and math.isnan(s["C"]["upper"])
+    assert s["C"]["could_bid"] is False
+    assert e.diagnostics["ineligible_never_bidder"][0][-1] == reason
+
+    # The earlier rule, kept for the ablation.
+    e = _fake_engine("ABC", states, ladder, ineligible_never_bidders="raise_bound")
     s = e._build_bid_summary(player)
     assert (s["C"]["upper"], s["C"]["observation_type"]) == (35.0, "left")
-    assert e.diagnostics["ineligible_never_bidder"][0][-1] == reason
+    assert s["C"]["could_bid"] is False
+
+
+def test_H1_could_bid_reaches_the_frame_and_is_not_a_feature():
+    players, bids = _reserve_auction()
+    _, t = _replay(players, bids, purse=100, min_squad_size=3)
+    assert t["could_bid"].dtype == bool
+    # Lot 2 opens at 70 and CSK can pay at most 60. It did bid on lot 1.
+    assert not _row(t, 2, "CSK")["could_bid"]
+    assert _row(t, 1, "CSK")["could_bid"]
+    features = [c for key, cols in t.attrs.items() if key.endswith("_columns")
+                for c in cols]
+    assert "could_bid" not in features
 
 
 def test_H1_overseas_cap_applies_only_to_overseas_players():
     player, ladder = _sold_lot(overseas=True)
     states = {"A": _state(), "B": _state(), "C": _state(overseas_bought=8)}
     s = _fake_engine("ABC", states, ladder)._build_bid_summary(player)
-    assert s["C"]["upper"] == 35.0
+    assert s["C"]["observation_type"] == "unknown"
     player, ladder = _sold_lot(overseas=False)
     s = _fake_engine("ABC", states, ladder)._build_bid_summary(player)
     assert s["C"]["upper"] == 20.0
