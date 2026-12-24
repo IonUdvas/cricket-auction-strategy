@@ -64,6 +64,7 @@ No change needed.
 | M7 | `no_hindsight` ablation changed two things | Two separate ablations, in the experiment notebook | notebook |
 | M8 | No price-level context | Two options, ablated against each other: `data.edition_context` (purse, mega flag) and `data.price_normalisation: purse`, the default since the 2023-24 ablations | `src/training.py` |
 | M10 | Outbid upper bound one increment too low | `[last_bid, next_bid + increment)` from `bid_increments.csv` (per season, derived from the trail; the steps differ by edition) | `auction_replay_engine.py`, `bid_increments.py` |
+| M11 | An Indian player listed by country of birth counted as overseas | Jhathavedh Subramanyan (born in Hong Kong, plays for Hyderabad) is Indian: he was the Sunrisers' ninth overseas player of 2024 | `auction_replay_engine.py::NOT_OVERSEAS` |
 | L1 | Retained players produce no rows | Correct as is (retention prices are not bids); documented, and covered by a test | `auction_replay_engine.py` |
 | L2 | Money float noise | Rounded to 2 decimals of a lakh | `money.py` |
 | L3 | Blank overseas flag counted as overseas | Blank is not overseas, and is counted in the diagnostics | `auction_replay_engine.py::_apply_sale` |

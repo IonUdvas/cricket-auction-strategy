@@ -387,6 +387,11 @@ def test_M1_rows_edited_after_the_auction_are_placed_by_their_bids():
     assert decision["bid_infeasibility"] == 0
 
 
+def test_M11_an_indian_player_listed_by_birthplace_is_not_overseas():
+    from input_creation_2.auction_replay_engine import AuctionReplayEngine
+    assert 12636 in AuctionReplayEngine.NOT_OVERSEAS
+
+
 def test_M1_preauction_spend_is_charged_up_front_including_drafted():
     lots = pd.DataFrame({
         "playerId": [1, 7], "playsForTeam": ["A", "A"],

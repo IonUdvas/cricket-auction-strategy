@@ -101,6 +101,12 @@ class AuctionReplayEngine:
     # state and then removed from the bidding pool.
     PREAUCTION_STATUSES = (STATUS_RETAINED, STATUS_TRADED, STATUS_DRAFTED)
 
+    # Indian players the source lists by country of birth. 12636: Jhathavedh
+    # Subramanyan, born in Hong Kong, who plays for Hyderabad. As an overseas
+    # player he was the Sunrisers' ninth of 2024, one more than the rules
+    # allow, and cost them their last overseas place for 28 lots.
+    NOT_OVERSEAS = (12636,)
+
     ####################################################################
     # Team aliases
     ####################################################################
@@ -330,6 +336,12 @@ class AuctionReplayEngine:
             self.bid_df["playsForTeam"]
             .replace(self.TEAM_ALIASES)
         )
+
+        # Players whose overseas flag is wrong in the source.
+        flagged = self.player_df["playerId"].isin(self.NOT_OVERSEAS)
+        if "isPlayerOverseas" in self.player_df and flagged.any():
+            self.player_df["isPlayerOverseas"] = (
+                self.player_df["isPlayerOverseas"].mask(flagged, False))
 
         # ---------------------------------------------------------
         # Parse monetary columns
