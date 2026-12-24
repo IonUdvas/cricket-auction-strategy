@@ -625,7 +625,7 @@ def build_training_df(
 
     bid_increments = (default_bid_increments()
                       if data_cfg.get("bid_increments", True) else None)
-    ineligible_rule = data_cfg.get("ineligible_never_bidders", "raise_bound")
+    ineligible_rule = data_cfg.get("ineligible_never_bidders", "drop")
     min_squad_size = data_cfg.get("min_squad_size", None)
     winner_upper = data_cfg.get("winner_upper", "max_bid")
     winner_upper_cap = data_cfg.get("winner_upper_cap", None)
@@ -1234,6 +1234,17 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         min_squad = data_cfg.get("min_squad_size") or 18
         train_df = add_rival_money_features(train_df, min_squad)
         val_df = add_rival_money_features(val_df, min_squad)
+
+    ################################################################
+    # Teams that could bid but stayed silent (data.silent_teams), before
+    # the prices are normalised. Here and not in the replay, so cached
+    # builds serve both settings.
+    ################################################################
+
+    from input_creation_2.silent_teams import relabel_silent_teams
+    silent = data_cfg.get("silent_teams") or "sale_price"
+    train_df = relabel_silent_teams(train_df, silent)
+    val_df = relabel_silent_teams(val_df, silent)
 
     ################################################################
     # Input scaling: fit on TRAIN only, apply to both.

@@ -16,6 +16,7 @@ from test_lookahead import TEAMS, _edition, _tag_table
 from valuation_model.lookahead import LookaheadParams, ROLES
 from valuation_model.lookahead_backtest import (
     default_increment,
+    eligible_rows,
     follow_policy,
     market_metrics,
     market_sim,
@@ -162,3 +163,14 @@ def test_attach_replay_state_adds_only_missing_columns():
     assert (out["remaining_purse"] == preds["remaining_purse"]).all()
     with pytest.warns(UserWarning):
         attach_replay_state(preds.assign(playerId="nobody"), replay)
+
+
+def test_eligible_rows_reads_could_bid_before_the_label():
+    frame = pd.DataFrame({
+        "basePrice": [20.0, 20.0, 20.0], "upper_bid": [20.0, 35.0, 35.0],
+        "observation_type": ["left", "left", "interval"],
+        "winner": [False, False, False]})
+    # A saved frame without the column: a raised bound marks the team.
+    assert eligible_rows(frame).tolist() == [True, False, True]
+    frame["could_bid"] = [False, True, True]
+    assert eligible_rows(frame).tolist() == [False, True, True]

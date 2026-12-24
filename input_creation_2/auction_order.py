@@ -22,7 +22,8 @@ Order of preference:
 
   1. an explicit ordering column (lot number, timestamp), read in
      whichever direction leaves fewer unaffordable bids; ascending on
-     a tie. Rows whose timestamp is stale are then re-placed.
+     a tie. Listed players who were never called are left out first,
+     and rows whose timestamp is stale are then re-placed.
   2. without one, file order or its reverse, by the same test; the
      reverse (the historical assumption) on a tie, with a warning.
 
@@ -133,6 +134,36 @@ def _sorted_by(player_df, key):
     )
 
 
+def uncalled_players(player_df, bid_df, key, lead_hours=1.0,
+                     status_col="auctionStatus"):
+    """
+    Which rows are players on the list who were never put up for bidding.
+
+    2025 has 72 of them (James Anderson and Shakib Al Hasan are two): no
+    bid, and stamped hours before the first lot that drew one, when the list
+    was loaded. No other season's file carries such players. Sorted by their
+    stamp they become the first 72 lots, ahead of the marquee set, so every
+    real lot looks 72 lots later than it was. No team was ever asked about
+    them, so they are not lots, and resolve_auction_order leaves them out.
+
+    `key` is the timestamp column. Keys that are not epoch times (lot
+    numbers, sets) mark nobody.
+    """
+    key = pd.Series(np.asarray(key, dtype="float64"))
+    none = np.zeros(len(key), dtype=bool)
+    if (bid_df is None or not len(bid_df) or "playerId" not in player_df
+            or not key.median() > 1e8):
+        return none
+    hour = 3600.0 * (1e9 if key.median() > 1e17 else 1.0)
+    sound = ~_stale_timestamp_mask(key)
+    drew = player_df["playerId"].isin(set(bid_df["playerId"])).to_numpy()
+    if not (sound & drew).any():
+        return none
+    opened = key[sound & drew].min()
+    unsold = player_df[status_col].astype(str).str.upper().eq("UNSOLD").to_numpy()
+    return sound & unsold & ~drew & (key < opened - lead_hours * hour).to_numpy()
+
+
 def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None,
                           max_repairs=DEFAULT_MAX_REPAIRS):
     """
@@ -192,6 +223,13 @@ def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None,
 
     for col, key in _candidate_order_columns(player_df):
 
+        uncalled = uncalled_players(player_df, bid_df, key)
+        if uncalled.any():
+            if verbose:
+                print(f"  {uncalled.sum()} listed player(s) never put up for "
+                      f"bidding left out")
+            player_df = player_df[~uncalled].reset_index(drop=True)
+            key = key[~uncalled].reset_index(drop=True)
         n_distinct = int(pd.Series(key).nunique())
         asc = _sorted_by(player_df, key.to_numpy())
         desc = asc.iloc[::-1].reset_index(drop=True)
@@ -199,6 +237,7 @@ def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None,
         entry = {
             "column": col,
             "distinct": n_distinct,
+            "never_called": int(uncalled.sum()),
             "already_sorted": round(_monotone_fraction(key), 3),
             "overdraft_ascending": _overdraft(asc, max_purse),
             "overdraft_descending": _overdraft(desc, max_purse),
@@ -241,7 +280,7 @@ def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None,
         decision["method"] = f"column_{direction}"
         decision["bid_infeasibility"] = before
 
-        if before > 0:
+        if before > 0 or _late_edits(sorted_key).any():
             repaired, info = repair_stale_order(
                 chosen, bid_df, max_purse, sorted_key,
                 verbose=verbose, max_repairs=max_repairs,
@@ -249,7 +288,7 @@ def resolve_auction_order(player_df, max_purse, verbose=True, bid_df=None,
             after = _bid_infeasibility(repaired, bid_df, max_purse)
             decision["stale_repair"] = info
             decision["bid_infeasibility_after"] = after
-            if after < before:
+            if after <= before:
                 decision["method"] = f"column_{direction}_repaired"
                 decision["bid_infeasibility"] = after
                 chosen = repaired
@@ -446,107 +485,119 @@ def _stale_timestamp_mask(key, window_days=4.0):
     return (v - med).abs().to_numpy() > window
 
 
+def _late_edits(key, gap_hours=6.0, max_share=0.05):
+    """
+    Sound-looking timestamps that are record edits made after the auction:
+    the last few rows, cut off from everything before them by a long gap.
+
+    Four 2025 rows are stamped 08:04 the morning after the auction, 15 hours
+    after its last lot (Bhuvneshwar Kumar and Deepak Chahar among them).
+    The nights between auction days separate far more rows than `max_share`.
+    """
+    v = np.asarray(key, dtype="float64")
+    out = np.zeros(len(v), dtype=bool)
+    if len(v) < 3 or not np.nanmedian(v) > 1e8:
+        return out
+    gap = gap_hours * 3600.0 * (1e9 if np.nanmedian(v) > 1e17 else 1.0)
+    sound = np.flatnonzero(np.isfinite(v) & ~_stale_timestamp_mask(v))
+    order = sound[np.argsort(v[sound], kind="mergesort")]
+    cuts = np.flatnonzero(np.diff(v[order]) > gap)
+    if len(cuts) and len(order) - cuts[-1] - 1 <= max_share * len(order):
+        out[order[cuts[-1] + 1:]] = True
+    return out
+
+
+def _place(out, row, bid_df, max_purse):
+    """
+    (`out` with `row` inserted, position, infeasibility there): the LATEST
+    position with the least infeasibility.
+
+    Coarse-to-fine: every position is an O(n) test, so a stride pass is
+    followed by a refinement around its winner. The infeasibility of the
+    row's own bids only grows with position; other lots' shortfalls can
+    only shrink when a purchase moves later.
+    """
+    def score(pos):
+        cand = pd.concat([out.iloc[:pos], row.to_frame().T, out.iloc[pos:]],
+                         ignore_index=True)
+        return _bid_infeasibility(cand, bid_df, max_purse)
+
+    n = len(out)
+    stride = max(1, n // 24)
+    best_pos, best_bad = 0, np.inf
+    for pos in sorted({*range(0, n + 1, stride), n}):
+        bad = score(pos)
+        if bad <= best_bad + 1e-9:
+            best_bad, best_pos = min(bad, best_bad), pos
+    for pos in range(max(0, best_pos - stride), min(n, best_pos + stride) + 1):
+        bad = score(pos)
+        if bad < best_bad - 1e-9 or (bad <= best_bad + 1e-9 and pos > best_pos):
+            best_bad, best_pos = min(bad, best_bad), pos
+    placed = pd.concat([out.iloc[:best_pos], row.to_frame().T, out.iloc[best_pos:]],
+                       ignore_index=True)
+    return placed, best_pos, best_bad
+
+
 def repair_stale_order(frame, bid_df, max_purse, key, window_days=4.0,
                        verbose=True, max_repairs=DEFAULT_MAX_REPAIRS):
     """
-    Re-place rows whose ordering timestamp is outside the auction window.
+    Re-place rows whose ordering timestamp is not the moment of sale.
 
-    Each stale row is moved to the LATEST position at which every bid
-    recorded on that player is affordable. Latest-feasible rather than
-    first: it is the weakest claim the data supports -- "no later than
-    this" -- rather than an assumption that edited records were marquee
-    lots.
+    First the rows whose stamp says so: outside the auction window, or
+    edited after it ended (_late_edits). They are taken out together and put
+    back most expensive first, because an expensive lot constrains the
+    trajectory of every cheaper one, each at the LATEST position where every
+    recorded bid can still be paid for. Latest is the weakest claim the data
+    supports: "no later than this", not an assumption that edited records
+    were marquee lots.
 
-    Stale rows are placed most expensive first, because an expensive lot
-    constrains the trajectory of every cheaper one.
+    Then, while some bid still cannot be paid for, the lots it fell on are
+    re-placed the same way: a stamp inside the window can be wrong too. This
+    runs after the first step, because one misplaced star makes other lots
+    look impossible, and those were right where they were.
     """
-    import numpy as _np
-    import pandas as _pd
+    stale = _stale_timestamp_mask(key, window_days) | _late_edits(key)
+    ids = "_row"
+    out = frame.reset_index(drop=True).assign(**{ids: np.arange(len(frame))})
+    moved = {}
 
-    stale = _stale_timestamp_mask(key, window_days)
+    def by_price(mask):
+        rows = out.loc[mask]
+        rank = pd.to_numeric(rows["auctionPrice"], errors="coerce")
+        return rows.loc[rank.sort_values(ascending=False, na_position="last",
+                                         kind="mergesort").index]
 
-    ####################################################################
-    # A timestamp inside the window can still be wrong. The window test
-    # catches a record edited a year later; it does not catch one edited
-    # the morning after. So the mask is widened by the constraint itself:
-    # any player some team is modelled as outbidding with money it no
-    # longer has is mis-placed, whatever its timestamp says.
-    ####################################################################
-    stale = stale | _infeasible_player_mask(frame, bid_df, max_purse)
+    if stale.any():
+        dirty = by_price(stale)
+        out = out.loc[~stale].reset_index(drop=True)
+        for _, row in dirty.iterrows():
+            out, pos, bad = _place(out, row, bid_df, max_purse)
+            moved[row[ids]] = (row.get("playerName"), pos, bad)
 
-    if not stale.any():
-        return frame, {"stale_rows": 0, "moved": []}
+    bad = _bid_infeasibility(out, bid_df, max_purse)
+    moves = 0
+    while bad > 0 and moves < max_repairs:
+        # every lot with an impossible bid is a candidate, and so is every
+        # row placed above: whichever single move helps most is made
+        short = _infeasible_player_mask(out, bid_df, max_purse)
+        options = []
+        for _, row in by_price(short | out[ids].isin(moved).to_numpy()).iterrows():
+            rest = out[out[ids] != row[ids]].reset_index(drop=True)
+            options.append((*_place(rest, row, bid_df, max_purse), row))
+        best = min(options, key=lambda o: o[2])
+        if best[2] >= bad - 1e-9:
+            break
+        out, pos, bad, row = best
+        moved[row[ids]] = (row.get("playerName"), pos, bad)
+        moves += 1
 
-    # Bound the search: it is O(n^2) per repaired row, and beyond the
-    # worst offenders the residual is noise rather than a misplaced lot.
-    if stale.sum() > max_repairs:
-        price = _pd.to_numeric(frame["auctionPrice"], errors="coerce")
-        keep = price.where(stale).nlargest(max_repairs).index
-        stale = frame.index.isin(keep)
-
-    clean = frame.loc[~stale].reset_index(drop=True)
-    dirty = frame.loc[stale].copy()
-    dirty["_price"] = _pd.to_numeric(dirty["auctionPrice"], errors="coerce")
-    dirty = dirty.sort_values("_price", ascending=False, na_position="last")
-    dirty = dirty.drop(columns="_price")
-
-    moved = []
-    out = clean
-
-    for _, row in dirty.iterrows():
-        # Coarse-to-fine scan of the insertion point. Evaluating every
-        # position is O(n) calls of an O(n) test per repaired row, which
-        # is minutes per auction; a stride pass followed by a local
-        # refinement around the winner is the same answer for a fraction
-        # of the work, because infeasibility is monotone in position
-        # (moving a lot later can only ever cost a bidder money it has
-        # already spent).
-        def _score(pos):
-            cand = _pd.concat(
-                [out.iloc[:pos], row.to_frame().T, out.iloc[pos:]],
-                ignore_index=True,
-            )
-            return _bid_infeasibility(cand, bid_df, max_purse)
-
-        n = len(out)
-        stride = max(1, n // 24)
-        best_pos, best_bad = 0, None
-
-        coarse = list(range(0, n + 1, stride))
-        if coarse[-1] != n:
-            coarse.append(n)
-
-        for pos in coarse:
-            bad = _score(pos)
-            if best_bad is None or bad < best_bad - 1e-9:
-                best_bad, best_pos = bad, pos
-            elif bad <= best_bad + 1e-9 and bad == 0.0:
-                best_pos = pos          # latest feasible wins
-
-        for pos in range(max(0, best_pos - stride),
-                         min(n, best_pos + stride) + 1):
-            bad = _score(pos)
-            if bad < best_bad - 1e-9:
-                best_bad, best_pos = bad, pos
-            elif bad <= best_bad + 1e-9 and bad == 0.0:
-                best_pos = pos
-        out = _pd.concat(
-            [out.iloc[:best_pos], row.to_frame().T, out.iloc[best_pos:]],
-            ignore_index=True,
-        )
-        moved.append((row.get("playerName"), best_pos, best_bad))
-
-    if verbose:
-        print(f"    stale-timestamp repair: {int(stale.sum())} row(s) "
-              f"outside the auction window re-placed")
-        for name, pos, bad in moved:
+    moved = list(moved.values())
+    if verbose and moved:
+        print(f"    stale-timestamp repair: {len(moved)} row(s) re-placed")
+        for name, pos, left in moved:
             print(f"      {name!r} -> position {pos} "
-                  f"(residual infeasibility {bad:.0f})")
-
-    return out.reset_index(drop=True), {
-        "stale_rows": int(stale.sum()),
-        "moved": moved,
-    }
+                  f"(residual infeasibility {left:.0f})")
+    return out.drop(columns=ids), {"stale_rows": int(stale.sum()), "moved": moved}
 
 
 def _infeasible_player_mask(frame, bid_df, max_purse,

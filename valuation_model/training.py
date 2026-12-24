@@ -427,6 +427,10 @@ def evaluate_predictions(
             "contested_lot",
             "right_censored",
 
+            # False for a never-bidder that could not have bid
+            # (lookahead_backtest.eligible_rows).
+            "could_bid",
+
             "auction_year",
 
             # Auction progress -- the x-axis for any log_phi analysis.

@@ -212,9 +212,9 @@ class EditionArrays:
             return g
 
         # Intrinsic valuation of each player to each team. A team's row
-        # is missing only where it could not bid on an unsold lot; the
-        # lot's mean over teams stands in (the intrinsic tower differs by
-        # team only through the embedding). A frame without predictions
+        # is missing only where it could not bid; the lot's mean over
+        # teams stands in (the intrinsic tower differs by team only
+        # through the embedding). A frame without predictions
         # (a replay of the trail alone, for the war model) gets NaN.
         self.has_predictions = all(c in f.columns for c in PREDICTION_COLUMNS)
         nan_grid = np.full((L, K), np.nan)
@@ -234,18 +234,37 @@ class EditionArrays:
         # Team state before each lot. A team's state changes only at a
         # lot where it has a row (it bought there), so its row at the
         # NEXT lot it appears on is exactly its state at a gap: back-fill,
-        # then forward-fill the tail.
-        def state_grid(values):
-            g = pd.DataFrame(grid(values))
-            return g.bfill().ffill().to_numpy()
+        # then forward-fill the tail. A team often has no row after the
+        # purchase that filled its squad, and its last row is its state
+        # BEFORE that purchase, so the purchase is added to the tail.
+        # Otherwise a full squad would look able to bid to the end.
+        # `after`: (lot, team) cells past a purchase made at a last row.
+        last = np.where(self.has_row.any(axis=0),
+                        L - 1 - np.argmax(self.has_row[::-1], axis=0), L)
+        after = np.zeros((L, K), dtype=bool)
+        paid = np.zeros(K)
+        if "winner" in f.columns and "auctionPrice" in f.columns:
+            won = f["winner"].fillna(False).astype(bool).to_numpy()
+            cost = pd.to_numeric(f["auctionPrice"], errors="coerce").to_numpy(float)
+            for i, k, c in zip(li[won], ki[won], cost[won]):
+                if i == last[k] and np.isfinite(c):
+                    after[i + 1:, k] = True
+                    paid[k] = c
+        final = np.minimum(last, L - 1)
 
-        self.purse = state_grid(f["remaining_purse"])
-        self.slots = state_grid(f["remaining_slots"])
-        self.bought = state_grid(f["players_bought"])
-        self.overseas_bought = state_grid(f["overseas_bought"])
+        def state_grid(values, change=0.0):
+            g = pd.DataFrame(grid(values)).bfill().ffill().to_numpy()
+            return g + after * change
+
+        self.purse = state_grid(f["remaining_purse"], -paid)
+        self.slots = state_grid(f["remaining_slots"], -1.0)
+        self.bought = state_grid(f["players_bought"], 1.0)
+        self.overseas_bought = state_grid(
+            f["overseas_bought"], self.overseas[final].astype(float))
         defs = _deficits(f, targets)
         self.deficit = np.stack(
-            [state_grid(defs[:, m]) for m in range(NUM_ROLES)], axis=-1)
+            [np.maximum(state_grid(defs[:, m], -self.roles[final, m]), 0.0)
+             for m in range(NUM_ROLES)], axis=-1)
 
         self.min_squad_size = int(min_squad_size)
         self.overseas_limit = int(overseas_limit)

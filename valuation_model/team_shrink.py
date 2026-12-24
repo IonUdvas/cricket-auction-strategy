@@ -4,9 +4,9 @@ Making a team's name earn its effect (training.team_shrink).
 The team embedding starts at random N(0, 1) values and is not decayed, so what a
 team's name does to a valuation starts as chance and is free to grow into
 whatever fits the past.  From 2018 to 2025 the network learned to mark every
-player down by about a third for KKR.  Once purse and open slots are accounted
-for, KKR's shortfall in bids over those auctions is not distinguishable from
-zero, and in 2026 KKR bid the most.
+player down by about a third for KKR.  KKR did bid on fewer lots than its purse and
+open slots predict in seven of those eight auctions, so some markdown is
+plausible, but a third came from the random start.
 
 With a strength above 0 every team starts at zero, i.e. identical, and after
 each optimizer step the embeddings are pulled back towards zero:

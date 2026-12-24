@@ -631,7 +631,7 @@ def build_training_samples(
     archetype_df=None,
     auction_season=None,
     bid_increments=None,
-    ineligible_never_bidders="raise_bound",
+    ineligible_never_bidders="drop",
     min_squad_size=None,
     winner_upper="max_bid",
     winner_upper_cap=None,

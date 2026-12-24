@@ -309,6 +309,22 @@ def test_the_forecast_never_goes_below_the_networks_price():
                                out.loc[~out["raised"], "network_price"])
 
 
+def test_a_lot_with_no_war_expected_is_held_at_base():
+    class Chance:
+        def predict(self, table):
+            return pd.DataFrame({"p_contested": np.where(table["needy"] > table["needy"].median(), 0.9, 0.2)},
+                                index=table.index)
+
+    t = _network_table()
+    m = fit_network_first_model(t)
+    free, out = network_first_forecast(m, t), network_first_forecast(m, t, chance=Chance())
+    assert out["held"].any() and not out["held"].all()
+    np.testing.assert_array_equal(out["held"], out["p_contested"] < 0.5)
+    np.testing.assert_allclose(out.loc[out["held"], "price_median"], out.loc[out["held"], "base"])
+    np.testing.assert_allclose(out.loc[~out["held"], "price_median"], free.loc[~out["held"], "price_median"])
+    assert not (out["held"] & out["raised"]).any()
+
+
 def test_network_price_is_the_median_of_the_simulated_auction():
     low = network_features(_predictions([-2.0, -2.0, -2.0]))[NETWORK_PRICE][0]
     high = network_features(_predictions([3.0, 3.0, -2.0]))[NETWORK_PRICE][0]
