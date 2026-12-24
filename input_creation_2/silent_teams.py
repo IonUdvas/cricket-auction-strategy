@@ -11,20 +11,23 @@ entered only shows that it would not go past the price the player sold
 for. Reading it as "below base" on every star pulled the network's values
 down and its spread up to the ceiling.
 
-"sale_price", for a silent team on a lot sold above base:
-    its maximum bid reached the sale price   -> (0.01, sale price)
-    it did not                               -> the row is left out
-        (observation_type "unknown", which the dataset drops): it could
-        not have answered the price whatever it thought of the player.
+"sale_price" (default): a silent team on a lot sold above base gets
+    (0.01, sale price + one bid step). To enter it had to bid one step more
+    than the last bid, which is also where an outbid team's interval ends,
+    so the limit is read from the lot's outbid teams (the sale price itself
+    when it has none).
 "base_price": the replay's label, unchanged.
 
-Unsold lots and lots sold at base keep (0.01, base price): there the team
-passed on the player at that price. Teams that could not bid at all are
-data.ineligible_never_bidders' business and are left alone. The maximum bid
-is AuctionReplayEngine.max_bid's, from the pre-lot state in the frame.
+A silent team whose money ran out below the sale price is bounded by the
+sale price too: it could open, never did, and that is the most its silence
+can show. Unsold lots and lots sold at base keep (0.01, base price): there
+the team passed on the player at that price. Teams that placed a bid keep
+their own interval, and teams that could not bid at all are
+data.ineligible_never_bidders' business.
 
-For training frames only. Held-out frames keep their rows, so the simulated
-auction keeps every real bidder.
+Applied to training and held-out frames alike, so the held-out likelihood
+scores the same labels the model is fitted on. The simulated auction reads
+could_bid, never the bound (lookahead_backtest.eligible_rows).
 """
 
 import numpy as np
@@ -49,19 +52,7 @@ def could_bid(frame):
     return ~(never & raised)
 
 
-def max_bids(frame, min_squad_size=18):
-    """Purse less the edition's lowest base for every other unfilled minimum slot."""
-    base = pd.to_numeric(frame["basePrice"], errors="coerce")
-    year = frame["auction_year"] if "auction_year" in frame else pd.Series(0, index=frame.index)
-    reserve = base.where(base > 0).groupby(year).transform("min").fillna(0.0).to_numpy(float)
-    purse = pd.to_numeric(frame["remaining_purse"], errors="coerce").to_numpy(float)
-    if not min_squad_size:
-        return purse
-    bought = pd.to_numeric(frame["players_bought"], errors="coerce").fillna(0).to_numpy(float)
-    return purse - np.maximum(float(min_squad_size) - bought - 1.0, 0.0) * reserve
-
-
-def relabel_silent_teams(frame, mode="sale_price", min_squad_size=18):
+def relabel_silent_teams(frame, mode="sale_price"):
     """
     `frame` (rupee labels, before price normalisation) with silent teams
     relabelled as in the module docstring, attrs kept, and could_bid added
@@ -77,12 +68,15 @@ def relabel_silent_teams(frame, mode="sale_price", min_squad_size=18):
     base = pd.to_numeric(frame["basePrice"], errors="coerce").to_numpy(float)
     silent = ((frame["observation_type"] == "left").to_numpy() & able
               & ~_flag(frame["winner"]).to_numpy() & (price > base * (1 + _TOL)))
-    reached = max_bids(frame, min_squad_size) >= price - 1e-6
+
+    # The highest upper bound among the lot's outbid teams: price + one step.
+    outbid = frame["upper"].where(frame["observation_type"] == "interval")
+    keys = [c for c in ("auction_year", "playerId") if c in frame]
+    top = outbid.groupby([frame[c] for c in keys]).transform("max").to_numpy(float)
+    limit = np.fmax(price, top)
 
     out = frame.copy()
     out.attrs = dict(frame.attrs)
     out["could_bid"] = able
-    out["upper"] = np.where(silent & reached, price, frame["upper"].to_numpy(float))
-    out["observation_type"] = np.where(silent & ~reached, "unknown",
-                                       frame["observation_type"].astype(object))
+    out["upper"] = np.where(silent, limit, frame["upper"].to_numpy(float))
     return out

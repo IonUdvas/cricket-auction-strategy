@@ -1236,15 +1236,15 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
         val_df = add_rival_money_features(val_df, min_squad)
 
     ################################################################
-    # Teams that could bid but stayed silent (data.silent_teams):
-    # training labels only, before the prices are normalised. Here and
-    # not in the replay, so cached builds serve both settings.
+    # Teams that could bid but stayed silent (data.silent_teams), before
+    # the prices are normalised. Here and not in the replay, so cached
+    # builds serve both settings.
     ################################################################
 
     from input_creation_2.silent_teams import relabel_silent_teams
-    train_df = relabel_silent_teams(
-        train_df, data_cfg.get("silent_teams") or "base_price",
-        data_cfg.get("min_squad_size"))
+    silent = data_cfg.get("silent_teams") or "sale_price"
+    train_df = relabel_silent_teams(train_df, silent)
+    val_df = relabel_silent_teams(val_df, silent)
 
     ################################################################
     # Input scaling: fit on TRAIN only, apply to both.

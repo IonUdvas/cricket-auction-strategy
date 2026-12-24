@@ -133,16 +133,16 @@ data:
   # no label, because their silence says nothing about their value.
   # "raise_bound": the earlier (0.01, price) on a sold lot, dropped on
   # an unsold one. "base_price": the original (0.01, basePrice) for
-  # everyone. Teams that could bid keep (0.01, basePrice) in all three
-  # (review finding H1).
+  # everyone. Teams that could bid are silent_teams' business (review
+  # finding H1).
   ineligible_never_bidders: drop
 
   # Teams that could bid on a lot sold above base but never did.
-  # "sale_price": (0.01, sale price), or left out of training when the
-  # team's maximum bid was below the sale price. "base_price": the old
-  # (0.01, basePrice). Training labels only; see
+  # "sale_price": (0.01, sale price + one bid step), all their silence
+  # shows, because a third team joins only when one of the two bidding stops.
+  # "base_price": the old (0.01, basePrice). See
   # input_creation_2/silent_teams.py.
-  silent_teams: base_price
+  silent_teams: sale_price
 
   # Minimum squad a team must finish with (review finding L5). A team
   # keeps money for its unfilled minimum slots at the edition's lowest
