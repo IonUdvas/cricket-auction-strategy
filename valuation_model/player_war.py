@@ -44,7 +44,8 @@ NetworkFirstModel turns the order round: the network sets the price, and the
 market moves it. It starts from the network's own chance and size of a war
 and fits only corrections to them; the forecast for a sold lot
 (network_first_forecast) is the network's price, raised where the corrected
-model expects more. PlayerWarModel uses the network as one input of many.
+model expects more, and held at base where a PlayerWarModel expects no war.
+PlayerWarModel uses the network as one input of many.
 """
 
 from __future__ import annotations
@@ -499,14 +500,30 @@ def fit_network_first_model(table, corrections=MARKET_FEATURES + SO_FAR_FEATURES
                              l2_size=penalties[int(size.argmin())]).fit(table)
 
 
-def network_first_forecast(model, table, quantile=0.8):
+def network_first_forecast(model, table, quantile=0.8, chance=None,
+                           hold_below=0.5):
     """
     two_part_forecast of a NetworkFirstModel, with the network's own price
     (network_price) as the floor of the point forecast: price_median is the
     larger of the two, and `raised` says where the model raised it.
+
+    chance: a fitted war model (fit_player_war_model) that decides who sells
+    at base. A lot whose chance of a war it puts below `hold_below` is priced
+    at base (`held`), whatever the network says; the others keep the price
+    above, and p_contested is its chance. The network says what a player is
+    worth, but since silent teams are bounded by the sale price instead of
+    the base price it prices most uncontested sales above base; the war
+    model's chance does not depend on that bound. One half is where the
+    median of "base, or a war" leaves the base price, not a tuned number.
     """
     out = two_part_forecast(model, table, quantile)
     out["network_price"] = out["base"] * np.exp(table[NETWORK_PRICE].to_numpy(float))
     out["raised"] = out["price_median"] > out["network_price"] * (1 + 1e-9)
     out["price_median"] = np.maximum(out["price_median"], out["network_price"])
+    if chance is not None:
+        p = chance.predict(table)["p_contested"].to_numpy(float)
+        out["p_contested"] = p
+        out["held"] = p < hold_below
+        out["raised"] &= ~out["held"]
+        out["price_median"] = np.where(out["held"], out["base"], out["price_median"])
     return out
