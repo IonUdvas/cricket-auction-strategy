@@ -140,7 +140,7 @@ data:
   # team's maximum bid was below the sale price. "base_price": the old
   # (0.01, basePrice). Training labels only; see
   # input_creation_2/silent_teams.py.
-  silent_teams: sale_price
+  silent_teams: base_price
 
   # Minimum squad a team must finish with (review finding L5). A team
   # keeps money for its unfilled minimum slots at the edition's lowest

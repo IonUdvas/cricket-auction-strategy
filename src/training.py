@@ -1243,7 +1243,7 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
 
     from input_creation_2.silent_teams import relabel_silent_teams
     train_df = relabel_silent_teams(
-        train_df, data_cfg.get("silent_teams", "sale_price") or "base_price",
+        train_df, data_cfg.get("silent_teams") or "base_price",
         data_cfg.get("min_squad_size"))
 
     ################################################################
