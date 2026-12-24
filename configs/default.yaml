@@ -135,6 +135,13 @@ data:
   # (0.01, basePrice) either way (review finding H1).
   ineligible_never_bidders: raise_bound
 
+  # Teams that could bid on a lot sold above base but never did.
+  # "sale_price": (0.01, sale price), or left out of training when the
+  # team's maximum bid was below the sale price. "base_price": the old
+  # (0.01, basePrice). Training labels only; see
+  # input_creation_2/silent_teams.py.
+  silent_teams: sale_price
+
   # Minimum squad a team must finish with (review finding L5). A team
   # keeps money for its unfilled minimum slots at the edition's lowest
   # base price, so its maximum bid is below its purse. That maximum
