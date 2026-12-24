@@ -38,6 +38,7 @@ from valuation_model.war_model import (
     backtest,
     fit_war_model,
     lot_features,
+    mixture_mean,
     mixture_quantile,
     sample_prices,
     two_part_forecast,
@@ -162,6 +163,16 @@ def test_two_part_forecast_is_base_or_the_war_price():
     np.testing.assert_allclose(
         f["price_median"],
         mixture_quantile(0.5, f["base"], f["p_contested"], f["mult_mean"], f["mult_sd"]))
+
+
+def test_mixture_mean_is_the_average_of_the_sampled_prices():
+    base, p = np.array([200.0, 30.0, 200.0]), np.array([0.95, 0.4, 0.0])
+    m, s = np.array([1.2, 0.3, 1.0]), np.array([0.75, 0.75, 0.75])
+    mean = mixture_mean(base, p, m, s)
+    draws = sample_prices(400_000, base, p, m, s, np.random.default_rng(0))
+    np.testing.assert_allclose(mean, draws.mean(0), rtol=0.01)
+    assert mean[2] == pytest.approx(200.0)          # no war: the base price
+    assert mean[0] > mixture_quantile(0.5, base, p, m, s)[0]    # long right tail
 
 
 def test_fit_war_model_sold_only_conditions_on_a_sale():

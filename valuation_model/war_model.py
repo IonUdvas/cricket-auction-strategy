@@ -343,6 +343,34 @@ def mixture_quantile(q, base, p, m, s):
     return np.where(q <= 1.0 - p, base, war)
 
 
+def mixture_mean(base, p, m, s):
+    """
+    The average planning price: base with prob 1 - p, base * exp(N(m, s^2))
+    (at least base) with prob p. Prices have a long right tail, so for a lot
+    likely to be contested it sits above the median; summed over lots it is
+    the money the auction is expected to spend. Vectorised.
+    """
+    base, p, m, s = (np.asarray(v, float) for v in (base, p, m, s))
+    cdf = np.vectorize(_NORMAL.cdf, otypes=[float])
+    multiple = cdf(-m / s) + np.exp(m + s ** 2 / 2.0) * cdf(m / s + s)
+    return base * (1.0 - p + p * multiple)
+
+
+def add_prices(out, quantile=0.8):
+    """
+    The prices of a forecast that holds base, p_contested, mult_mean and
+    mult_sd, all read from the one mixture they describe. Changes `out`.
+    """
+    base = out["base"].to_numpy(float)
+    p, m, s = (out[c].to_numpy(float) for c in ("p_contested", "mult_mean", "mult_sd"))
+    out["war_price"] = base * np.exp(np.maximum(m, 0.0))
+    out["price_median"] = mixture_quantile(0.5, base, p, m, s)
+    out["price_mean"] = mixture_mean(base, p, m, s)
+    out["price_q"] = mixture_quantile(quantile, base, p, m, s)
+    out["p_war"] = war_probability(p, m, s)
+    return out
+
+
 def two_part_forecast(model, table, quantile=0.8):
     """
     The two-part price forecast of every lot in `table` (training_table
@@ -350,20 +378,13 @@ def two_part_forecast(model, table, quantile=0.8):
     p_contested; the war's size if it is, war_price = base * exp(m) (the
     median of the contested part, at least base); the point forecast
     price_median, the mixture's median (base when p <= 1/2: a lot is
-    more likely than not to go at base); price_q, the `quantile`
-    quantile; and p_war, the chance of 5x base or more.
+    more likely than not to go at base); price_mean, its average; price_q,
+    the `quantile` quantile; and p_war, the chance of 5x base or more.
     """
     keep = [c for c in ("auction_year", "auction_order", "playerId", "base",
                         "price", "sold", "contested", "min_base_indian",
                         "overseas", "mega") if c in table.columns]
-    out = table[keep].join(model.predict(table))
-    base = out["base"].to_numpy(float)
-    p, m, s = (out[c].to_numpy(float) for c in ("p_contested", "mult_mean", "mult_sd"))
-    out["war_price"] = base * np.exp(np.maximum(m, 0.0))
-    out["price_median"] = mixture_quantile(0.5, base, p, m, s)
-    out["price_q"] = mixture_quantile(quantile, base, p, m, s)
-    out["p_war"] = war_probability(p, m, s)
-    return out
+    return add_prices(table[keep].join(model.predict(table)), quantile)
 
 
 def war_probability(p, m, s, multiple=WAR_MULTIPLE):

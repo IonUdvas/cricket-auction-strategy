@@ -59,6 +59,7 @@ from valuation_model.war_model import (
     BASE_FEATURES,
     _ridge_logistic,
     _ridge_ols,
+    add_prices,
     tag_tables_by_edition,
     two_part_forecast,
     war_training_table,
@@ -510,20 +511,28 @@ def network_first_forecast(model, table, quantile=0.8, chance=None,
     chance: a fitted war model (fit_player_war_model) that decides who sells
     at base. A lot whose chance of a war it puts below `hold_below` is priced
     at base (`held`), whatever the network says; the others keep the price
-    above, and p_contested is its chance. The network says what a player is
+    above. Its chance replaces the model's own in every price, so
+    price_median, price_mean, price_q and p_war all describe the forecast
+    that p_contested reports. The network says what a player is
     worth, but since silent teams are bounded by the sale price instead of
     the base price it prices most uncontested sales above base; the war
     model's chance does not depend on that bound. One half is where the
     median of "base, or a war" leaves the base price, not a tuned number.
+
+    price_median is the typical price and price_mean the average one, which
+    is higher for most lots because prices have a long right tail. Use the
+    first for one player's likely price, the second for expected spending.
+    The network's floor and the hold at base apply to price_median only.
     """
     out = two_part_forecast(model, table, quantile)
+    if chance is not None:
+        out["p_contested"] = chance.predict(table)["p_contested"].to_numpy(float)
+        out = add_prices(out, quantile)
     out["network_price"] = out["base"] * np.exp(table[NETWORK_PRICE].to_numpy(float))
     out["raised"] = out["price_median"] > out["network_price"] * (1 + 1e-9)
     out["price_median"] = np.maximum(out["price_median"], out["network_price"])
     if chance is not None:
-        p = chance.predict(table)["p_contested"].to_numpy(float)
-        out["p_contested"] = p
-        out["held"] = p < hold_below
+        out["held"] = out["p_contested"] < hold_below
         out["raised"] &= ~out["held"]
         out["price_median"] = np.where(out["held"], out["base"], out["price_median"])
     return out
