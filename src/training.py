@@ -625,7 +625,7 @@ def build_training_df(
 
     bid_increments = (default_bid_increments()
                       if data_cfg.get("bid_increments", True) else None)
-    ineligible_rule = data_cfg.get("ineligible_never_bidders", "raise_bound")
+    ineligible_rule = data_cfg.get("ineligible_never_bidders", "drop")
     min_squad_size = data_cfg.get("min_squad_size", None)
     winner_upper = data_cfg.get("winner_upper", "max_bid")
     winner_upper_cap = data_cfg.get("winner_upper_cap", None)

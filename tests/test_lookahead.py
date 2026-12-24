@@ -332,6 +332,27 @@ def test_missing_row_takes_the_next_rows_state():
     assert arr.purse[2, k] == pytest.approx(float(expected["remaining_purse"].iloc[0]))
 
 
+def test_missing_rows_after_a_last_purchase_take_the_state_after_it():
+    """A team with no row after the purchase that filled its squad has a
+    full squad from then on, not the free slot it had before buying."""
+    frame = _edition(seed=2)
+    won = frame[frame["winner"] & (frame["auction_order"] < 9)].iloc[-1]
+    team, lot = won["team"], int(won["auction_order"])
+    mine = frame["team"] == team
+    frame.loc[mine, "remaining_slots"] += 1 - int(won["remaining_slots"])
+    gone = mine & (frame["auction_order"] > lot)
+    tags = _tag_table(10, seed=2)
+    full, cut = EditionArrays(frame, tags), EditionArrays(frame[~gone], tags)
+    k = full.teams.index(team)
+    assert cut.slots[lot - 1, k] == 1                # before the purchase
+    assert (cut.slots[lot:, k] == 0).all()
+    assert not cut.eligible_now(lot)[:, k].any()
+    assert cut.purse[lot, k] == pytest.approx(full.purse[lot, k])
+    assert cut.bought[lot, k] == full.bought[lot, k]
+    needed = cut.deficit[lot - 1, k] - cut.roles[lot - 1]
+    assert np.array_equal(cut.deficit[lot, k], np.maximum(needed, 0))
+
+
 def test_price_to_beat_with_one_rival_is_its_value_or_base():
     frame = _edition(n_lots=3, seed=3)
     frame = frame[frame["team"].isin(["A", "B"])].copy()

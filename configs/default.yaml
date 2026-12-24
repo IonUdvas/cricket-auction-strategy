@@ -129,11 +129,13 @@ data:
   bid_increments: true
 
   # Teams that never bid on a lot but COULD NOT have (no squad slot,
-  # at the overseas cap, purse below the base price). "raise_bound":
-  # (0.01, price) on a sold lot, dropped on an unsold one. "base_price":
-  # the old (0.01, basePrice) for everyone. Teams that could bid keep
-  # (0.01, basePrice) either way (review finding H1).
-  ineligible_never_bidders: raise_bound
+  # at the overseas cap, not enough money for the base price). "drop":
+  # no label, because their silence says nothing about their value.
+  # "raise_bound": the earlier (0.01, price) on a sold lot, dropped on
+  # an unsold one. "base_price": the original (0.01, basePrice) for
+  # everyone. Teams that could bid keep (0.01, basePrice) in all three
+  # (review finding H1).
+  ineligible_never_bidders: drop
 
   # Minimum squad a team must finish with (review finding L5). A team
   # keeps money for its unfilled minimum slots at the edition's lowest
