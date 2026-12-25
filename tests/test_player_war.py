@@ -335,6 +335,7 @@ def test_a_lot_with_no_war_expected_is_held_at_base():
         np.maximum(mixture_quantile(0.5, *mixture), out["network_price"])[~out["held"]])
     np.testing.assert_allclose(out["price_mean"], mixture_mean(*mixture))
     np.testing.assert_allclose(out["price_q"], mixture_quantile(0.8, *mixture))
+    np.testing.assert_allclose(out["price_high"], mixture_quantile(0.9, *mixture))
 
 
 def test_network_price_is_the_median_of_the_simulated_auction():

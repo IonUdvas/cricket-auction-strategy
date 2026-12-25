@@ -512,8 +512,8 @@ def network_first_forecast(model, table, quantile=0.8, chance=None,
     at base. A lot whose chance of a war it puts below `hold_below` is priced
     at base (`held`), whatever the network says; the others keep the price
     above. Its chance replaces the model's own in every price, so
-    price_median, price_mean, price_q and p_war all describe the forecast
-    that p_contested reports. The network says what a player is
+    price_median, price_mean, price_high, price_cvar, price_q and p_war all
+    describe the forecast that p_contested reports. The network says what a player is
     worth, but since silent teams are bounded by the sale price instead of
     the base price it prices most uncontested sales above base; the war
     model's chance does not depend on that bound. One half is where the
@@ -522,6 +522,8 @@ def network_first_forecast(model, table, quantile=0.8, chance=None,
     price_median is the typical price and price_mean the average one, which
     is higher for most lots because prices have a long right tail. Use the
     first for one player's likely price, the second for expected spending.
+    price_high is what he should pass about 1 time in 10, and price_cvar the
+    average over that dearest tenth. Both are for reporting only.
     The network's floor and the hold at base apply to price_median only.
     """
     out = two_part_forecast(model, table, quantile)

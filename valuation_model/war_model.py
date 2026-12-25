@@ -356,6 +356,31 @@ def mixture_mean(base, p, m, s):
     return base * (1.0 - p + p * multiple)
 
 
+def mixture_upper_cvar(q, base, p, m, s):
+    """
+    The upper-tail CVaR of the planning price: its average over the most
+    expensive 1 - q of its own forecast (1/(1-q) times the integral of the
+    quantiles above q). A lot whose chance of a war is below 1 - q fills the
+    rest of that share with the base price. The tail is the log-normal's, so
+    this leans on the assumed shape far more than a quantile does.
+    Vectorised.
+    """
+    base, p, m, s = (np.asarray(v, float) for v in (base, p, m, s))
+    cdf = np.vectorize(_NORMAL.cdf, otypes=[float])
+    share = 1.0 - q
+    war = np.minimum(p, share)                       # war mass inside the tail
+    inner = np.clip(1.0 - war / np.maximum(p, 1e-12), 0.0, 1.0 - 1e-12)
+    start = np.where(inner > 0, np.vectorize(_NORMAL.inv_cdf, otypes=[float])(
+        np.maximum(inner, 1e-12)), -np.inf)
+    floor = -m / s                                   # below it the multiple is 1
+    low = np.maximum(start, floor)
+    multiple = p * (cdf(low) - cdf(start) + np.exp(m + s ** 2 / 2.0) * cdf(s - low))
+    return base * (share - war + multiple) / share
+
+
+HIGH_QUANTILE = 0.9     # price_high: a lot should pass it about 1 time in 10
+
+
 def add_prices(out, quantile=0.8):
     """
     The prices of a forecast that holds base, p_contested, mult_mean and
@@ -366,6 +391,8 @@ def add_prices(out, quantile=0.8):
     out["war_price"] = base * np.exp(np.maximum(m, 0.0))
     out["price_median"] = mixture_quantile(0.5, base, p, m, s)
     out["price_mean"] = mixture_mean(base, p, m, s)
+    out["price_high"] = mixture_quantile(HIGH_QUANTILE, base, p, m, s)
+    out["price_cvar"] = mixture_upper_cvar(HIGH_QUANTILE, base, p, m, s)   # reporting only
     out["price_q"] = mixture_quantile(quantile, base, p, m, s)
     out["p_war"] = war_probability(p, m, s)
     return out
@@ -378,8 +405,10 @@ def two_part_forecast(model, table, quantile=0.8):
     p_contested; the war's size if it is, war_price = base * exp(m) (the
     median of the contested part, at least base); the point forecast
     price_median, the mixture's median (base when p <= 1/2: a lot is
-    more likely than not to go at base); price_mean, its average; price_q,
-    the `quantile` quantile; and p_war, the chance of 5x base or more.
+    more likely than not to go at base); price_mean, its average;
+    price_high, its 90% quantile; price_cvar, its average beyond that
+    quantile (reporting only); price_q, the `quantile` quantile; and
+    p_war, the chance of 5x base or more.
     """
     keep = [c for c in ("auction_year", "auction_order", "playerId", "base",
                         "price", "sold", "contested", "min_base_indian",

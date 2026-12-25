@@ -35,11 +35,13 @@ from valuation_model.war_model import (
     WAR_MULTIPLE,
     WarModel,
     _auc,
+    add_prices,
     backtest,
     fit_war_model,
     lot_features,
     mixture_mean,
     mixture_quantile,
+    mixture_upper_cvar,
     sample_prices,
     two_part_forecast,
     war_probability,
@@ -173,6 +175,31 @@ def test_mixture_mean_is_the_average_of_the_sampled_prices():
     np.testing.assert_allclose(mean, draws.mean(0), rtol=0.01)
     assert mean[2] == pytest.approx(200.0)          # no war: the base price
     assert mean[0] > mixture_quantile(0.5, base, p, m, s)[0]    # long right tail
+
+
+def test_one_sampled_price_in_ten_passes_the_high_price():
+    f = pd.DataFrame({"base": [200.0, 30.0, 200.0], "p_contested": [0.95, 0.4, 0.05],
+                      "mult_mean": [1.2, 0.3, 1.0], "mult_sd": 0.75})
+    draws = sample_prices(400_000, f["base"], f["p_contested"], f["mult_mean"],
+                          f["mult_sd"], np.random.default_rng(0))
+    high = add_prices(f)["price_high"].to_numpy()
+    passed = (draws > high * (1 + 1e-9)).mean(0)
+    np.testing.assert_allclose(passed[:2], 0.1, atol=0.005)
+    assert high[2] == 200.0 and passed[2] < 0.1     # a war is under 1 in 10: base
+
+
+def test_upper_cvar_is_the_average_of_the_dearest_tenth():
+    # A likely war; a war under 1 in 10; wars mostly floored at base; no war.
+    base = np.array([200.0, 30.0, 200.0, 50.0])
+    p, m = np.array([0.95, 0.05, 0.6, 0.0]), np.array([1.2, 1.0, -1.0, 1.0])
+    s = np.full(4, 0.75)
+    draws = np.sort(sample_prices(400_000, base, p, m, s, np.random.default_rng(0)), axis=0)
+    cvar = mixture_upper_cvar(0.9, base, p, m, s)
+    np.testing.assert_allclose(cvar, draws[-40_000:].mean(0), rtol=0.01)
+    assert cvar[3] == pytest.approx(50.0)
+    assert (cvar >= mixture_quantile(0.9, base, p, m, s) - 1e-9).all()
+    np.testing.assert_allclose(mixture_upper_cvar(0.0, base, p, m, s),
+                               mixture_mean(base, p, m, s))
 
 
 def test_fit_war_model_sold_only_conditions_on_a_sale():
