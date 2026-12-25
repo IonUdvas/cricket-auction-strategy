@@ -31,7 +31,12 @@ from valuation_model.player_war import (
     player_war_table,
     share_contested_so_far,
 )
-from valuation_model.war_model import WarModel, two_part_forecast
+from valuation_model.war_model import (
+    WarModel,
+    mixture_mean,
+    mixture_quantile,
+    two_part_forecast,
+)
 
 
 def _table(n=600, seed=0, player_effect=2.0):
@@ -317,12 +322,20 @@ def test_a_lot_with_no_war_expected_is_held_at_base():
 
     t = _network_table()
     m = fit_network_first_model(t)
-    free, out = network_first_forecast(m, t), network_first_forecast(m, t, chance=Chance())
+    out = network_first_forecast(m, t, chance=Chance())
     assert out["held"].any() and not out["held"].all()
     np.testing.assert_array_equal(out["held"], out["p_contested"] < 0.5)
     np.testing.assert_allclose(out.loc[out["held"], "price_median"], out.loc[out["held"], "base"])
-    np.testing.assert_allclose(out.loc[~out["held"], "price_median"], free.loc[~out["held"], "price_median"])
     assert not (out["held"] & out["raised"]).any()
+    # Every price is read with the chance the forecast reports, not with the
+    # size model's own.
+    mixture = [out[c] for c in ("base", "p_contested", "mult_mean", "mult_sd")]
+    np.testing.assert_allclose(
+        out.loc[~out["held"], "price_median"],
+        np.maximum(mixture_quantile(0.5, *mixture), out["network_price"])[~out["held"]])
+    np.testing.assert_allclose(out["price_mean"], mixture_mean(*mixture))
+    np.testing.assert_allclose(out["price_q"], mixture_quantile(0.8, *mixture))
+    np.testing.assert_allclose(out["price_high"], mixture_quantile(0.9, *mixture))
 
 
 def test_network_price_is_the_median_of_the_simulated_auction():
