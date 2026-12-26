@@ -223,6 +223,42 @@ Switched on by `model.shared_effect: true` (off by default). Then:
 
 ---
 
+## Alternate method: a value network and an RL bidding agent
+
+The default model learns one number per team, how far it would go for a player.
+The alternate method splits it in two:
+
+* a **value network**, which no longer sees the team's purse: what the player
+  is worth to the team in this situation;
+* a **bidding agent** (`valuation_model/bidding_agent.py`), which learns by
+  reinforcement to collect the most value plus money left, less a penalty per
+  role left empty. The penalty is what a sold player costs on average (about
+  2.8% of the purse), because the place still has to be filled. Its limit is
+  the price at which buying and passing are worth the same.
+
+`src/rl_double_training.train_rl_double` trains them in turns: fit the values
+to the recorded bids, learn the best policy for those values, read the value
+behind each bid off that policy, refit the values. `follow` is how closely real
+teams keep to the policy.
+
+To forecast, values become limits, the lot goes for the second-highest limit
+(`valuation_model/ceilings.py`), and the same war model as the default
+(`valuation_model/player_war.py`) turns that into a price:
+
+```python
+from src.alternate_model import price_auction
+prices = price_auction(prep, 2026)          # prep from prepare_holdout_data
+```
+
+`price_auction(..., mocks="mock_prices.csv", weight=0.6)` also moves each price
+part of the way to his price in mock auctions (`valuation_model/mock_prices.py`).
+It is optional: a player without a mock price keeps his price exactly.
+
+Settings are the `rl_double` block of the config. Nothing uses this method
+unless it is called.
+
+---
+
 ## Single-team lookahead: saving money for the roles still needed
 
 The valuation model says what a player is worth to a team; the lookahead says
