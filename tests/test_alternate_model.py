@@ -11,7 +11,7 @@ import yaml
 from src import training as T
 from src.alternate_model import CONFIG, forecast_prices, settings
 from src.rl_double_training import (
-    AGENT_DEFAULTS, _later_values, agent_settings, lot_nll, without_purse)
+    AGENT_DEFAULTS, _later_values, agent_settings, average_price, lot_nll, without_purse)
 from valuation_model.bidding_agent import Agent, Game, simulate_rivals
 from valuation_model.ceilings import simulate_market
 from valuation_model.lookahead import NUM_ROLES, ROLES
@@ -159,6 +159,13 @@ def test_the_value_network_does_not_see_the_purse():
     f.attrs["team_state_columns"] = ["remaining_purse", "remaining_slots"]
     assert without_purse(f).attrs["team_state_columns"] == ["remaining_slots"]
     assert f.attrs["team_state_columns"] == ["remaining_purse", "remaining_slots"]
+
+
+def test_the_penalty_is_the_average_price_in_each_editions_own_money():
+    f = pd.DataFrame({"auction_year": [2018, 2018, 2018, 2026], "winner": [True, True, False, True],
+                      "auctionPrice": [80.0, 240.0, 8000.0, 500.0]})
+    # 2018: 1% and 3% of 8,000. 2026: 4% of 12,500.
+    assert average_price(f) == pytest.approx((2.0 + 4.0) / 2)
 
 
 # ---- the auction with limits --------------------------------------------

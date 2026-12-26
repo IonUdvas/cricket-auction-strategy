@@ -21,8 +21,8 @@ recorded bids under both parts, stops falling; the best round is kept.
 
 Only the values are fitted to bids. The agent is trained on its own
 reward, so a bid is explained by a high value or by a policy that has a
-reason to pay up, never by a policy bent to fit. The penalty is a setting,
-chosen by the held-out likelihood of earlier editions.
+reason to pay up, never by a policy bent to fit. The penalty is not tuned
+either: an empty place costs what an average player costs (average_price).
 """
 
 from __future__ import annotations
@@ -50,8 +50,10 @@ from valuation_model.war_model import edition_tags
 AGENT_DEFAULTS = {
     "rounds": 1,            # value refits; the reported results use one
     "tol": 0.0005,          # least fall in the training loss (nats per row)
-    "role_penalty": 3.0,    # % of the purse, per place left empty in a role
-    "squad_penalty": 3.0,   # % of the purse, per player short of the minimum
+    "role_penalty": None,   # % of the purse, per place left empty in a role;
+                            # None = what a player costs on average, see
+                            # average_price
+    "squad_penalty": None,  # the same, per player short of the minimum squad
     "money_weight": 1.0,    # worth of a unit left at the end; null = set so
                             # that values equal bids on average
     "taste": 1.0,           # share of the network's spread the agent takes as
@@ -129,6 +131,19 @@ def without_purse(frame):
     out.attrs["team_state_columns"] = [
         c for c in frame.attrs["team_state_columns"] if c != "remaining_purse"]
     return out
+
+
+def average_price(train):
+    """
+    What a sold player costs, in % of the season's purse: the mean of the
+    training editions' averages (2.2 to 3.2 in every edition since 2018).
+    It is the penalty for an empty place: the place still has to be filled,
+    and filling it costs about what a player usually costs.
+    """
+    sold = train[train["winner"].astype(bool) & train["auctionPrice"].notna()]
+    purse = sold["auction_year"].map(lambda y: T.AUCTION_MAX_PURSES[int(y)])
+    share = 100.0 * sold["auctionPrice"].astype(float) / purse
+    return float(share.groupby(sold["auction_year"]).mean().mean())
 
 
 def _later_values(train, held_out):
@@ -287,9 +302,11 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
     ed_tr, ed_va = (_editions(f, tags, min_squad, settings, seed0)
                     for f in _later_values(tr, va))
 
-    agent = Agent(ed_tr[0].game.roles.shape[1],
-                  role_penalty_vector(float(settings["role_penalty"])),
-                  float(settings["squad_penalty"]), seed=seed0)
+    usual = average_price(train_df)
+    penalty = {k: usual if settings[k] is None else float(settings[k])
+               for k in ("role_penalty", "squad_penalty")}
+    agent = Agent(ed_tr[0].game.roles.shape[1], role_penalty_vector(penalty["role_penalty"]),
+                  penalty["squad_penalty"], seed=seed0)
     weight = settings["money_weight"]
     agent.net.money_weight = 1.0 if weight is None else float(weight)
     informative = lower > 1.0
@@ -335,6 +352,6 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
 
     out = best["result"]
     out.update(rl_history=pd.DataFrame(history), rl_agent=agent, rl_curves=best["curves"],
-               rl_values=best["values"], rl_market=best["market"], rl_settings=settings,
+               rl_values=best["values"], rl_market=best["market"], rl_settings={**settings, **penalty},
                rl_start=start)
     return out

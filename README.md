@@ -232,8 +232,9 @@ The alternate method splits it in two:
   is worth to the team in this situation;
 * a **bidding agent** (`valuation_model/bidding_agent.py`), which learns by
   reinforcement to collect the most value plus money left, less a penalty per
-  role left empty. Its limit is the price at which buying and passing are
-  worth the same.
+  role left empty. The penalty is what a sold player costs on average (about
+  2.8% of the purse), because the place still has to be filled. Its limit is
+  the price at which buying and passing are worth the same.
 
 `src/rl_double_training.train_rl_double` trains them in turns: fit the values
 to the recorded bids, learn the best policy for those values, read the value
