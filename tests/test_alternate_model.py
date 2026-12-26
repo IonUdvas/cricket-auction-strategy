@@ -8,10 +8,12 @@ import pytest
 import torch
 import yaml
 
+from input_creation_2.archetypes import ARCHETYPE_TARGETS
 from src import training as T
 from src.alternate_model import CONFIG, forecast_prices, settings
 from src.rl_double_training import (
-    AGENT_DEFAULTS, _later_values, agent_settings, average_price, lot_nll, without_purse)
+    AGENT_DEFAULTS, Edition, _later_values, agent_settings, average_price, fit_follow,
+    follow_of, lot_nll, role_targets, without_purse)
 from valuation_model.bidding_agent import Agent, Game, simulate_rivals
 from valuation_model.ceilings import simulate_market
 from valuation_model.lookahead import NUM_ROLES, ROLES
@@ -166,6 +168,46 @@ def test_the_penalty_is_the_average_price_in_each_editions_own_money():
                       "auctionPrice": [80.0, 240.0, 8000.0, 500.0]})
     # 2018: 1% and 3% of 8,000. 2026: 4% of 12,500.
     assert average_price(f) == pytest.approx((2.0 + 4.0) / 2)
+
+
+def test_role_targets_are_what_most_teams_end_with():
+    f, tags = edition(lots=9)
+    tags[:] = False
+    tags.iloc[:, ROLES.index("opener")] = True        # everyone buys three openers
+    for r in ROLES:
+        f[f"{r}_needed"] = float(ARCHETYPE_TARGETS[r])
+    for t, need in (("A", 0.0), ("B", 0.0), ("C", 2.0)):      # one team in three has no keeper
+        f.loc[f["team"] == t, "wicketkeeper_needed"] = need
+    got = dict(zip(ROLES, role_targets(f, tags)))
+    assert got["opener"] == 3 and got["wicketkeeper"] == 0 and got["finisher"] == 0
+    assert dict(zip(ROLES, role_targets(f, tags, share=0.5)))["wicketkeeper"] == 2
+
+
+def test_a_lower_target_leaves_fewer_places_open():
+    f, tags = edition()
+    f["opener_needed"], f["wicketkeeper_needed"] = 2.0, 1.0
+    full = np.array([float(ARCHETYPE_TARGETS[r]) for r in ROLES])
+    lower = full.copy()
+    lower[ROLES.index("opener")] -= 1
+    lower[ROLES.index("wicketkeeper")] = 0
+    make = lambda targets: Edition(f, tags, 2024, np.arange(len(f)), 18,
+                                   {**AGENT_DEFAULTS, "paths": 2}, 0, targets)
+    old, new = make(full).game.start["deficit"], make(lower).game.start["deficit"]
+    assert (old[:, ROLES.index("opener")] == 2).all() and (new[:, ROLES.index("opener")] == 1).all()
+    assert (new[:, ROLES.index("wicketkeeper")] == 0).all()
+    assert np.array_equal(make(None).game.start["deficit"], old)
+
+
+def test_follow_shares_by_kind_of_auction():
+    curve = lambda best: [(x - best) ** 2 for x in (0.0, 0.3, 0.6, 1.0)]
+    losses = pd.DataFrame([curve(0.1), curve(0.7), curve(0.7)], index=[2022, 2023, 2024],
+                          columns=[0.0, 0.3, 0.6, 1.0])
+    got = fit_follow(losses)
+    # The mean of all three (best at 0.5) counts as one more auction.
+    assert got["mega"] == pytest.approx((0.1 + 0.5) / 2, abs=0.011)
+    assert got["mini"] == pytest.approx((0.7 + 0.7 + 0.5) / 3, abs=0.011)
+    assert follow_of(got, 2025) == got["mega"] and follow_of(got, 2026) == got["mini"]
+    assert follow_of(0.3, 2026) == 0.3
 
 
 # ---- the auction with limits --------------------------------------------

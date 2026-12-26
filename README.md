@@ -233,13 +233,16 @@ The alternate method splits it in two:
 * a **bidding agent** (`valuation_model/bidding_agent.py`), which learns by
   reinforcement to collect the most value plus money left, less a penalty per
   role left empty. The penalty is what a sold player costs on average (about
-  2.8% of the purse), because the place still has to be filled. Its limit is
-  the price at which buying and passing are worth the same.
+  2.8% of the purse): the base price of whoever fills the place, plus what is
+  lost by not having the usual player. A role's places are what most teams
+  ended earlier auctions with. The agent's limit is the price at which buying
+  and passing are worth the same.
 
 `src/rl_double_training.train_rl_double` trains them in turns: fit the values
 to the recorded bids, learn the best policy for those values, read the value
 behind each bid off that policy, refit the values. `follow` is how closely real
-teams keep to the policy.
+teams keep to the policy, with one share for mega and one for mini auctions
+(`fit_follow`, from the held-out bid losses of `follow_losses`).
 
 To forecast, values become limits, the lot goes for the second-highest limit
 (`valuation_model/ceilings.py`), and the same war model as the default

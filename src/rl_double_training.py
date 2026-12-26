@@ -22,7 +22,8 @@ recorded bids under both parts, stops falling; the best round is kept.
 Only the values are fitted to bids. The agent is trained on its own
 reward, so a bid is explained by a high value or by a policy that has a
 reason to pay up, never by a policy bent to fit. The penalty is not tuned
-either: an empty place costs what an average player costs (average_price).
+either: an empty place costs what an average player costs (average_price),
+and a place counts only if most teams fill it (role_targets).
 """
 
 from __future__ import annotations
@@ -34,13 +35,15 @@ from contextlib import contextmanager
 import numpy as np
 import pandas as pd
 import torch
+from scipy.interpolate import CubicSpline
 
+from input_creation_2.archetypes import ARCHETYPE_TARGETS
 from input_creation_2.silent_teams import relabel_silent_teams
 from src import training as T
 from src.joint_training import season_frame, tag_table_from_frames
 from valuation_model.bidding_agent import Agent, Game, simulate_rivals
 from valuation_model.ceilings import CURVE_POINTS, simulate_market
-from valuation_model.lookahead import role_penalty_vector
+from valuation_model.lookahead import ROLES, role_penalty_vector
 from valuation_model.lookahead_backtest import eligible_rows, market_metrics
 from valuation_model.lookahead_replay import EditionArrays
 from valuation_model.losses import SharedEffectIntervalLoss
@@ -54,13 +57,16 @@ AGENT_DEFAULTS = {
                             # None = what a player costs on average, see
                             # average_price
     "squad_penalty": None,  # the same, per player short of the minimum squad
+    "role_targets": None,   # {role: places}; None = what most teams ended
+                            # earlier auctions with, see role_targets
     "money_weight": 1.0,    # worth of a unit left at the end; null = set so
                             # that values equal bids on average
     "taste": 1.0,           # share of the network's spread the agent takes as
                             # real differences in value it can wait for; the
                             # rest is the network not knowing
-    "follow": 0.3,          # how closely real teams follow the best policy:
-                            # log(value / bid) is this share of the agent's
+    # How closely real teams follow the best policy: log(value / bid) is
+    # this share of the agent's. One number, or one per kind of auction.
+    "follow": {"mega": 0.10, "mini": 0.49},
     "clip": 1.5,            # bound on |log(value / bid)|
     "paths": 200,           # simulated auctions per edition
     "iterations": 12,       # policy iterations from scratch
@@ -135,15 +141,74 @@ def without_purse(frame):
 
 def average_price(train):
     """
-    What a sold player costs, in % of the season's purse: the mean of the
-    training editions' averages (2.2 to 3.2 in every edition since 2018).
-    It is the penalty for an empty place: the place still has to be filled,
-    and filling it costs about what a player usually costs.
+    The penalty for an empty place, in % of the season's purse: the mean of
+    the training editions' average price of a sold player.
+
+    A place left empty is filled later by a player at base price, so it
+    costs his price plus what the squad loses by having him and not the
+    usual player. With worth read from prices that is
+    base + (average - base) = average: leaving the place empty saves
+    nothing over buying the usual player at the usual price.
     """
     sold = train[train["winner"].astype(bool) & train["auctionPrice"].notna()]
     purse = sold["auction_year"].map(lambda y: T.AUCTION_MAX_PURSES[int(y)])
     share = 100.0 * sold["auctionPrice"].astype(float) / purse
     return float(share.groupby(sold["auction_year"]).mean().mean())
+
+
+def final_role_counts(train, tags):
+    """
+    One row per team and training edition: how many players of each role it
+    had when the auction ended, kept players included, up to the
+    ARCHETYPE_TARGETS that `<role>_needed` counts down from.
+    """
+    full = np.array([float(ARCHETYPE_TARGETS.get(r, 0)) for r in ROLES])
+    rows = []
+    for year, g in train.groupby("auction_year"):
+        arr = EditionArrays(g.reset_index(drop=True), edition_tags(tags, year))
+        won = g[g["winner"].astype(bool) & g["auctionPrice"].notna()]
+        lot = {o: i for i, o in enumerate(arr.order)}
+        for k, team in enumerate(arr.teams):
+            bought = arr.roles[[lot[o] for o in won.loc[won["team"] == team, "auction_order"]]]
+            left = np.maximum(arr.deficit[0, k] - bought.sum(axis=0), 0)
+            rows.append([year, team, *(full - left)])
+    return pd.DataFrame(rows, columns=["auction_year", "team", *ROLES])
+
+
+def role_targets(train, tags, share=0.75):
+    """
+    (R,) places a squad has to fill: for each role the number that at least
+    `share` of the teams ended the training editions with. A role many
+    teams go without asks for nobody.
+    """
+    counts = final_role_counts(train, tags)[list(ROLES)].to_numpy()
+    return np.sort(counts, axis=0)[int(np.floor((1 - share) * (len(counts) - 1)))]
+
+
+def auction_kind(year):
+    return "mega" if int(year) in T.MEGA_AUCTION_SEASONS else "mini"
+
+
+def follow_of(spec, year):
+    """The follow share of one edition: a number, or {"mega": f, "mini": f}."""
+    return float(spec[auction_kind(year)] if isinstance(spec, dict) else spec)
+
+
+def fit_follow(losses):
+    """
+    {"mega": f, "mini": f} from held-out bid losses: one row per earlier
+    edition, one column per follow share tried (alternate_model.
+    follow_losses). Each kind takes the share with the least loss summed
+    over its own editions plus the mean loss of all of them, which counts
+    as one more edition: with one or two mega auctions to learn from, the
+    share leans towards the one that suits every auction.
+    """
+    grid = np.linspace(min(losses.columns), max(losses.columns), 101)
+    table = losses.sort_index(axis=1)
+    curves = CubicSpline(table.columns.to_numpy(float), table.to_numpy(float), axis=1)(grid)
+    kinds = np.array([auction_kind(y) for y in table.index])
+    return {k: round(float(grid[np.argmin(curves[kinds == k].sum(axis=0) + curves.mean(axis=0))]), 2)
+            for k in ("mega", "mini")}
 
 
 def _later_values(train, held_out):
@@ -159,8 +224,12 @@ def _later_values(train, held_out):
 class Edition:
     """One auction edition: its game, its simulated market, its rows."""
 
-    def __init__(self, frame, tags, year, index, min_squad, settings, seed):
-        self.taste, self.follow = float(settings["taste"]), float(settings["follow"])
+    def __init__(self, frame, tags, year, index, min_squad, settings, seed, targets=None):
+        # `<role>_needed` counts down from ARCHETYPE_TARGETS; a lower target
+        # takes the difference off.
+        self.surplus = 0.0 if targets is None else np.array(
+            [float(ARCHETYPE_TARGETS.get(r, 0)) for r in ROLES]) - targets
+        self.taste, self.follow = float(settings["taste"]), follow_of(settings["follow"], year)
         self.unit = T.AUCTION_MAX_PURSES[int(year)] / 100.0
         self.index = index
         self.tags = edition_tags(tags, year)
@@ -187,8 +256,10 @@ class Edition:
         self.base = arr.base[i]
 
     def arrays(self, frame):
-        return EditionArrays(frame.iloc[self.index].reset_index(drop=True), self.tags,
-                             min_squad_size=self.min_squad)
+        arr = EditionArrays(frame.iloc[self.index].reset_index(drop=True), self.tags,
+                            min_squad_size=self.min_squad)
+        arr.deficit = np.maximum(arr.deficit - self.surplus, 0.0)
+        return arr
 
     def set_values(self, frame):
         arr = self.arrays(frame)
@@ -207,9 +278,10 @@ class Edition:
         return bids * (best / bids) ** self.follow
 
 
-def _editions(frame, tags, min_squad, settings, seed):
+def _editions(frame, tags, min_squad, settings, seed, targets=None):
     years = frame["auction_year"].to_numpy()
-    return [Edition(frame, tags, y, np.flatnonzero(years == y), min_squad, settings, seed)
+    return [Edition(frame, tags, y, np.flatnonzero(years == y), min_squad, settings, seed,
+                    targets)
             for y in sorted(set(years))]
 
 
@@ -299,7 +371,11 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
     start = start or value_step(lower, upper)
     tr, va = frames(start)
     market = record(0, lot_nll(tr, lower, upper), va, val_bounds, None, np.nan, began)
-    ed_tr, ed_va = (_editions(f, tags, min_squad, settings, seed0)
+    if settings["role_targets"] is None:
+        targets = role_targets(train_df, tags)
+    else:
+        targets = np.array([float(settings["role_targets"].get(r, 0)) for r in ROLES])
+    ed_tr, ed_va = (_editions(f, tags, min_squad, settings, seed0, targets)
                     for f in _later_values(tr, va))
 
     usual = average_price(train_df)
@@ -352,6 +428,7 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
 
     out = best["result"]
     out.update(rl_history=pd.DataFrame(history), rl_agent=agent, rl_curves=best["curves"],
-               rl_values=best["values"], rl_market=best["market"], rl_settings={**settings, **penalty},
+               rl_values=best["values"], rl_market=best["market"], rl_settings={
+                   **settings, **penalty, "role_targets": dict(zip(ROLES, targets))},
                rl_start=start)
     return out
