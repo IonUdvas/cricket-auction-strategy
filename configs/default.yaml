@@ -612,21 +612,27 @@ rl_double:
   tol: 0.0005
   # % of the season's purse lost per place left empty in a role, and per
   # player short of the minimum squad. null = what a sold player cost on
-  # average in the training editions (about 2.8), because the place still
-  # has to be filled. The bids alone cannot tell 0 from 6 apart, but with 0
-  # the agent leaves about 7 places empty.
+  # average in the training editions (about 2.8): the base price of the
+  # player who fills the place, plus what is lost by not having the usual
+  # one.
   role_penalty: null
   squad_penalty: null
+  # {role: places a squad has to fill}. null = the number at least 3 in 4
+  # teams ended the training editions with, so a role many teams go
+  # without (batting allrounders) asks for nobody. The network's own need
+  # inputs still count down from ARCHETYPE_TARGETS.
+  role_targets: null
   # What a unit of money left at the end is worth; null = set so that
   # values equal bids on average.
   money_weight: 1.0
   # Share of the network's spread the agent takes as real taste.
   taste: 1.0
-  # How closely real teams follow the agent's best policy (1 = exactly).
-  # One share for every team: over nine held-out editions the teams' own
-  # shares differed no more than chance, and shares learned on earlier
-  # editions explained later bids worse. 0.15 to 0.6 are close to equal.
-  follow: 0.3
+  # How closely real teams follow the agent's best policy (1 = exactly):
+  # one number, or one per kind of auction. These are fitted on the nine
+  # editions 2018-2026 (rl_double_training.fit_follow) and meant for the
+  # next one; to forecast an edition among them, refit on those before it.
+  # The teams' own shares differ no more than chance.
+  follow: {mega: 0.10, mini: 0.49}
   clip: 1.5
   paths: 200
   iterations: 12

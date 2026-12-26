@@ -60,6 +60,27 @@ def double_training(prep, seed=0, steps=CONFIG["budget_steps"], n_draws=4000, **
     return result, ceiling_network_features(values, *result["rl_curves"])
 
 
+def follow_losses(prep, shares=(0.0, 0.15, 0.3, 0.6, 1.0), seed=0, steps=CONFIG["budget_steps"]):
+    """
+    Held-out bid loss of every training edition of `prep` (rows) at each
+    follow share (columns), for rl_double_training.fit_follow. To forecast
+    an auction with shares that never saw it:
+
+        price_auction(prep, 2026, follow=fit_follow(follow_losses(prep)))
+    """
+    out = {}
+    for year in sorted(prep[0]["auction_year"].unique()):
+        held, start, row = hold_out(prep, year), None, {}
+        for f in shares:
+            with settings(steps):
+                cfg = {**T.config, "rl_double": {**(T.config.get("rl_double") or {}), "follow": f}}
+                r = train_rl_double(held, seed=seed, cfg=cfg, start=start, n_draws=100)
+            start = r["rl_start"]
+            row[f] = r["rl_history"]["nll_lot"].iloc[-1]
+        out[int(year)] = row
+    return pd.DataFrame.from_dict(out, orient="index")
+
+
 def default_training(prep, seed=0, steps=CONFIG["budget_steps"]):
     """double_training for the default network: no agent, value is limit."""
     with settings(steps):
