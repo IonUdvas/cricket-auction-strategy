@@ -599,3 +599,32 @@ joint:
     learning_rate: 0.05
     num_leaves: 15
     min_child_samples: 20
+
+####################################################################
+# Double training with a value network and an RL bidding agent
+# (src/rl_double_training.py): the alternate method. Not used unless
+# src/alternate_model.py or train_rl_double is called.
+####################################################################
+rl_double:
+  # Value refits. The reported results use one; more stop when the training
+  # loss stops falling.
+  rounds: 1
+  tol: 0.0005
+  # % of the season's purse lost per place left empty in a role, and per
+  # player short of the minimum squad.
+  role_penalty: 3.0
+  squad_penalty: 3.0
+  # What a unit of money left at the end is worth; null = set so that
+  # values equal bids on average.
+  money_weight: 1.0
+  # Share of the network's spread the agent takes as real taste.
+  taste: 1.0
+  # How closely real teams follow the agent's best policy (1 = exactly).
+  # With 2022-2024 held out, 0.3 explained the bids better than 0.15, 0.6
+  # or 1.
+  follow: 0.3
+  clip: 1.5
+  paths: 200
+  iterations: 12
+  warm_iterations: 5
+  episodes: 1500

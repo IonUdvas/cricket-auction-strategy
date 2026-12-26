@@ -1,0 +1,340 @@
+"""
+Double training with a bidding agent: the value of a player and the best
+price to bid for him, learned in turns from the same bids.
+
+  value network  what a player is worth to a team in this situation
+                 (player quality, needs, auction state; not the purse).
+  bidding agent  valuation_model/bidding_agent.py: given those values, the
+                 policy with the highest value of players bought plus money
+                 left, less a high penalty for every role left empty. Its
+                 action is the highest price worth paying.
+
+  round 0  fit the value network to the recorded bids as they stand. It
+           also says how the other teams bid in the agent's auctions, and
+           is not changed for that purpose again.
+  agent    learn the best policy for the current values.
+  value    a bid interval [l, u) is the best response of values in
+           [v(l), v(u)): refit the value network to those.
+
+The last two repeat until the training loss, the likelihood of the
+recorded bids under both parts, stops falling; the best round is kept.
+
+Only the values are fitted to bids. The agent is trained on its own
+reward, so a bid is explained by a high value or by a policy that has a
+reason to pay up, never by a policy bent to fit. The penalty is a setting,
+chosen by the held-out likelihood of earlier editions.
+"""
+
+from __future__ import annotations
+
+import copy
+import time
+from contextlib import contextmanager
+
+import numpy as np
+import pandas as pd
+import torch
+
+from input_creation_2.silent_teams import relabel_silent_teams
+from src import training as T
+from src.joint_training import season_frame, tag_table_from_frames
+from valuation_model.bidding_agent import Agent, Game, simulate_rivals
+from valuation_model.ceilings import CURVE_POINTS, simulate_market
+from valuation_model.lookahead import role_penalty_vector
+from valuation_model.lookahead_backtest import eligible_rows, market_metrics
+from valuation_model.lookahead_replay import EditionArrays
+from valuation_model.losses import SharedEffectIntervalLoss
+from valuation_model.war_model import edition_tags
+
+
+AGENT_DEFAULTS = {
+    "rounds": 1,            # value refits; the reported results use one
+    "tol": 0.0005,          # least fall in the training loss (nats per row)
+    "role_penalty": 3.0,    # % of the purse, per place left empty in a role
+    "squad_penalty": 3.0,   # % of the purse, per player short of the minimum
+    "money_weight": 1.0,    # worth of a unit left at the end; null = set so
+                            # that values equal bids on average
+    "taste": 1.0,           # share of the network's spread the agent takes as
+                            # real differences in value it can wait for; the
+                            # rest is the network not knowing
+    "follow": 0.3,          # how closely real teams follow the best policy:
+                            # log(value / bid) is this share of the agent's
+    "clip": 1.5,            # bound on |log(value / bid)|
+    "paths": 200,           # simulated auctions per edition
+    "iterations": 12,       # policy iterations from scratch
+    "warm_iterations": 5,   # ... from the previous round's policy
+    "episodes": 1500,       # auctions played per edition and iteration
+}
+
+
+def agent_settings(cfg):
+    given = (cfg or {}).get("rl_double", {}) or {}
+    unknown = set(given) - set(AGENT_DEFAULTS)
+    if unknown:
+        raise ValueError(f"unknown rl_double settings: {sorted(unknown)}")
+    return {**AGENT_DEFAULTS, **given}
+
+
+@contextmanager
+def _config(**blocks):
+    original = copy.deepcopy(T.config)
+    try:
+        for name, values in blocks.items():
+            T.config.setdefault(name, {}).update(values)
+        yield
+    finally:
+        T.config.clear()
+        T.config.update(original)
+
+
+def _labelled(frame, silent):
+    """The rows a fit uses, with the silent-team labels already applied."""
+    out = relabel_silent_teams(frame, silent)
+    out = out[out["observation_type"] != "unknown"].reset_index(drop=True)
+    out.attrs = dict(frame.attrs)
+    return out
+
+
+def _with_bounds(frame, lower, upper):
+    out = frame.copy()
+    out.attrs = dict(frame.attrs)
+    out["lower"], out["upper"] = lower, upper
+    return out
+
+
+def lot_nll(preds, lower, upper):
+    """
+    Held-out negative log-likelihood per row, each lot's shared effect
+    integrated out (the fitted likelihood, uniform weights). `lower` and
+    `upper` bound the quantity `preds` describes, in the same money.
+    """
+    lots = pd.factorize(preds["auction_year"].astype(str) + "|"
+                        + preds["playerId"].astype(str))[0]
+    col = lambda c: torch.tensor(preds[c].to_numpy(float), dtype=torch.float64)
+    n = len(preds)
+    stats = SharedEffectIntervalLoss(num_nodes=32, quadrature="bracketed")(
+        mu=col("predicted_mu_effective"), sigma=col("predicted_sigma"),
+        lower_bid=torch.tensor(np.asarray(lower, float)),
+        upper_bid=torch.tensor(np.asarray(upper, float)),
+        observation_type=preds["observation_type"].tolist(),
+        weight=torch.ones(n, dtype=torch.float64),
+        tau=col("predicted_tau"), lot_index=torch.tensor(lots))
+    return float(stats["nll"])
+
+
+def without_purse(frame):
+    """`frame` with the purse off the list of the value network's inputs."""
+    out = frame.copy()
+    out.attrs = dict(frame.attrs)
+    out.attrs["team_state_columns"] = [
+        c for c in frame.attrs["team_state_columns"] if c != "remaining_purse"]
+    return out
+
+
+def _later_values(train, held_out):
+    """
+    Both frames with the location used for lots still to come: the
+    intrinsic value plus the TRAINING editions' average adjustment. log phi
+    of a later lot itself moves with purchases not made yet.
+    """
+    shift = float(np.mean(train["predicted_mu_effective"] - train["predicted_mu"]))
+    return tuple(f.assign(predicted_mu=f["predicted_mu"] + shift) for f in (train, held_out))
+
+
+class Edition:
+    """One auction edition: its game, its simulated market, its rows."""
+
+    def __init__(self, frame, tags, year, index, min_squad, settings, seed):
+        self.taste, self.follow = float(settings["taste"]), float(settings["follow"])
+        self.unit = T.AUCTION_MAX_PURSES[int(year)] / 100.0
+        self.index = index
+        self.tags = edition_tags(tags, year)
+        self.min_squad = min_squad
+        arr = self.arrays(frame)
+        start = dict(purse=arr.purse[0] / self.unit, slots=arr.slots[0],
+                     overseas=arr.overseas_room[0], short=arr.squad_short[0],
+                     deficit=arr.deficit[0])
+        mu = arr.mu - np.log(self.unit)
+        self.game = Game(arr.base / self.unit, arr.roles, arr.overseas, mu, arr.sigma,
+                         arr.tau, mu, arr.sigma, arr.tau, start, arr.reserve / self.unit)
+        self.market = simulate_rivals(self.game, int(settings["paths"]), seed)
+        f = frame.iloc[index]
+        lot = {o: i for i, o in enumerate(arr.order)}
+        team = {t: k for k, t in enumerate(arr.teams)}
+        self.lot = f["auction_order"].map(lot).to_numpy()
+        self.team = f["team"].map(team).to_numpy()
+        i, k = self.lot, self.team
+        self.state = dict(purse=arr.purse[i, k] / self.unit, slots=arr.slots[i, k],
+                          overseas=arr.overseas_room[i, k], short=arr.squad_short[i, k],
+                          deficit=arr.deficit[i, k])
+        self.set_values(frame)
+        self.most = arr.max_bid[i, k]
+        self.base = arr.base[i]
+
+    def arrays(self, frame):
+        return EditionArrays(frame.iloc[self.index].reset_index(drop=True), self.tags,
+                             min_squad_size=self.min_squad)
+
+    def set_values(self, frame):
+        arr = self.arrays(frame)
+        # Spread the agent does not act on goes into the mean, shaded as in
+        # valuation_model.lookahead.risk_adjusted_value.
+        total = np.sqrt(arr.sigma ** 2 + arr.tau[:, None] ** 2)
+        mean = arr.mu + (1 - self.taste) * (total ** 2 / 2 - 0.25 * total)
+        self.game.set_values(mean - np.log(self.unit), self.taste * arr.sigma,
+                             self.taste * arr.tau)
+
+    def values(self, agent, bids, clip):
+        """(N, P) value behind (N, P) bids, in the edition's own money."""
+        bids = np.asarray(bids, float)
+        best = self.unit * agent.value_of_bids(self.game, self.lot, self.state,
+                                               bids / self.unit, clip)
+        return bids * (best / bids) ** self.follow
+
+
+def _editions(frame, tags, min_squad, settings, seed):
+    years = frame["auction_year"].to_numpy()
+    return [Edition(frame, tags, y, np.flatnonzero(years == y), min_squad, settings, seed)
+            for y in sorted(set(years))]
+
+
+def value_intervals(editions, agent, lower, upper, clip):
+    """The value interval behind each row's bid interval; an end that
+    carries no information (below any bid) is left as it is."""
+    out_l, out_u = lower.copy(), upper.copy()
+    for e in editions:
+        lo, up = lower[e.index], upper[e.index]
+        v = e.values(agent, np.stack([np.maximum(lo, 1e-3), up], axis=1), clip)
+        out_u[e.index] = v[:, 1]
+        informative = lo > 1.0
+        out_l[e.index[informative]] = np.minimum(v[:, 0], v[:, 1] * (1 - 1e-6))[informative]
+    return out_l, out_u
+
+
+def policy_curves(frame, editions, agent, clip, points=CURVE_POINTS):
+    """(N, points) prices from base to the most a team can bid, and the
+    value at which the agent would pay each; NaN where it cannot bid."""
+    n = len(frame)
+    bids, values = np.full((n, points), np.nan), np.full((n, points), np.nan)
+    able = eligible_rows(frame)
+    for e in editions:
+        top = np.maximum(e.most, e.base * 1.001)
+        grid = e.base[:, None] * (top / e.base)[:, None] ** np.linspace(0, 1, points)
+        v = np.maximum.accumulate(e.values(agent, grid, clip), axis=1)
+        bids[e.index], values[e.index] = grid, v * (1 + 1e-9 * np.arange(points))
+    bids[~able], values[~able] = np.nan, np.nan
+    return bids, values
+
+
+def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose=True):
+    """
+    The loop in the module docstring, on `prep` from prepare_holdout_data.
+    start: a round-0 result (this function's `rl_start`) to share between
+    settings.
+
+    Returns the kept round's train_from_prepared result (`val_predictions`
+    are VALUES), plus rl_history, rl_agent, rl_curves (price and value per
+    held-out row), rl_values (that frame with team state), rl_market.
+    """
+    cfg = cfg if cfg is not None else T.config
+    settings = agent_settings(cfg)
+    data_cfg = cfg.get("data", {}) or {}
+    silent = data_cfg.get("silent_teams") or "sale_price"
+    min_squad = int(data_cfg.get("min_squad_size") or 18)
+    clip, seed0 = float(settings["clip"]), 0 if seed is None else int(seed)
+
+    train_df, val_df, encoders, roles = prep
+    train_df, val_df = (without_purse(_labelled(f, silent)) for f in (train_df, val_df))
+    tags = tag_table_from_frames(train_df, val_df)
+    if tags is None:
+        raise ValueError("the frames need the replay's archetype (role12_*) columns")
+    lower, upper = (train_df[c].to_numpy(float) for c in ("lower", "upper"))
+    val_bounds = tuple(val_df[c].to_numpy(float) for c in ("lower", "upper"))
+
+    def value_step(lo, up):
+        with _config(data={"silent_teams": "base_price"}):      # already applied
+            return T.train_from_prepared(
+                (_with_bounds(train_df, lo, up), val_df, encoders, roles), seed=seed)
+
+    def frames(result):
+        device = next(result["model"].parameters()).device
+        return tuple(season_frame(result["model"], result[d], device,
+                                  result["price_normalisation"])
+                     for d in ("train_dataset", "val_dataset"))
+
+    history = []
+
+    def record(round_, train_loss, preds, bounds, curves, change, began, agent=None,
+               markup=np.nan, spread=np.nan):
+        market = simulate_market(preds, *(curves or (None, None)), n_draws=n_draws)
+        row = {"round": round_, "loss_train": train_loss, "nll_lot": lot_nll(preds, *bounds),
+               "change": change, "seconds": round(time.time() - began, 1),
+               "left_short": agent.log[-1]["left_short"] if agent else np.nan,
+               "money_weight": agent.net.money_weight if agent else np.nan,
+               "markup": markup, "markup_spread": spread,
+               **market_metrics(market)}
+        history.append(row)
+        if verbose:
+            print(f"  round {round_}: training loss {train_loss:.4f} | held out "
+                  f"{row['nll_lot']:.4f} | price error {row.get('mean_abs_log', np.nan):.3f}"
+                  f" | change {change:.3f}", flush=True)
+        return market
+
+    began = time.time()
+    start = start or value_step(lower, upper)
+    tr, va = frames(start)
+    market = record(0, lot_nll(tr, lower, upper), va, val_bounds, None, np.nan, began)
+    ed_tr, ed_va = (_editions(f, tags, min_squad, settings, seed0)
+                    for f in _later_values(tr, va))
+
+    agent = Agent(ed_tr[0].game.roles.shape[1],
+                  role_penalty_vector(float(settings["role_penalty"])),
+                  float(settings["squad_penalty"]), seed=seed0)
+    weight = settings["money_weight"]
+    agent.net.money_weight = 1.0 if weight is None else float(weight)
+    informative = lower > 1.0
+    best = None
+    shift = np.zeros(len(train_df))
+    for round_ in range(1, int(settings["rounds"]) + 1):
+        began = time.time()
+        # Held-out values are predictions, so the agent may practise on that
+        # auction list too; it never sees what happened there.
+        agent.learn([e.game for e in ed_tr + ed_va], [e.market for e in ed_tr + ed_va],
+                    iterations=int(settings["iterations" if round_ == 1 else "warm_iterations"]),
+                    episodes=int(settings["episodes"]))
+        lo, up = value_intervals(ed_tr, agent, lower, upper, clip)
+        if weight is None:
+            # Values, penalties and leftover money all times g give the same
+            # bids. Hold the average value at the bid and let the worth of
+            # leftover money move instead.
+            for _ in range(2):
+                g = np.exp(np.mean(np.log(lo / lower)[informative]))
+                if abs(np.log(g)) < 0.05:
+                    break
+                agent.net.money_weight = float(np.clip(agent.net.money_weight / g, 0.02, 3.0))
+                agent.learn([e.game for e in ed_tr + ed_va], [e.market for e in ed_tr + ed_va],
+                            iterations=int(settings["warm_iterations"]),
+                            episodes=int(settings["episodes"]))
+                lo, up = value_intervals(ed_tr, agent, lower, upper, clip)
+        change = float(np.mean(np.abs(np.log(up / upper) - shift)))
+        shift = np.log(up / upper)
+        result = value_step(lo, up)
+        tr, va = frames(result)
+        train_loss = lot_nll(tr, lo, up)
+        curves = policy_curves(va, ed_va, agent, clip)
+        bounds = value_intervals(ed_va, agent, *val_bounds, clip)
+        moved = np.log(lo / lower)[informative]
+        market = record(round_, train_loss, va, bounds, curves, change, began, agent,
+                        float(moved.mean()), float(moved.std()))
+        if best is not None and train_loss > best["loss"] - float(settings["tol"]):
+            break
+        best = dict(loss=train_loss, result=result, curves=curves, values=va, market=market)
+        for eds, f in zip((ed_tr, ed_va), _later_values(tr, va)):
+            for e in eds:
+                e.set_values(f)
+
+    out = best["result"]
+    out.update(rl_history=pd.DataFrame(history), rl_agent=agent, rl_curves=best["curves"],
+               rl_values=best["values"], rl_market=best["market"], rl_settings=settings,
+               rl_start=start)
+    return out
