@@ -30,7 +30,13 @@ from valuation_model.mock_prices import (
 
 
 # Both networks are fitted with the shared lot effect and this step budget.
-CONFIG = {"shared_effect": True, "budget_steps": 4500}
+# A forecast averages the network features of several training runs.
+CONFIG = {"shared_effect": True, "budget_steps": 4500, "seeds": (0, 1, 2)}
+
+# The war model's shrinkage behind the alternate method, chosen on the price
+# error of 2022-2026 and meant for the next auction. The default network keeps
+# player_war's own values.
+WAR_PRIORS = {"prior_lots": 30.0, "prior_balls": 240.0}
 
 
 @contextmanager
@@ -60,6 +66,27 @@ def double_training(prep, seed=0, steps=CONFIG["budget_steps"], n_draws=4000, **
     return result, ceiling_network_features(values, *result["rl_curves"])
 
 
+def follow_losses(prep, shares=(0.0, 0.15, 0.3, 0.6, 1.0), seed=0, steps=CONFIG["budget_steps"]):
+    """
+    Held-out bid loss of every training edition of `prep` (rows) at each
+    follow share (columns), for rl_double_training.fit_follow. To forecast
+    an auction with shares that never saw it:
+
+        price_auction(prep, 2026, follow=fit_follow(follow_losses(prep)))
+    """
+    out = {}
+    for year in sorted(prep[0]["auction_year"].unique()):
+        held, start, row = hold_out(prep, year), None, {}
+        for f in shares:
+            with settings(steps):
+                cfg = {**T.config, "rl_double": {**(T.config.get("rl_double") or {}), "follow": f}}
+                r = train_rl_double(held, seed=seed, cfg=cfg, start=start, n_draws=100)
+            start = r["rl_start"]
+            row[f] = r["rl_history"]["nll_lot"].iloc[-1]
+        out[int(year)] = row
+    return pd.DataFrame.from_dict(out, orient="index")
+
+
 def default_training(prep, seed=0, steps=CONFIG["budget_steps"]):
     """double_training for the default network: no agent, value is limit."""
     with settings(steps):
@@ -67,27 +94,32 @@ def default_training(prep, seed=0, steps=CONFIG["budget_steps"]):
     return result, PW.network_features(with_lot_ids(result))
 
 
-def held_out_table(prep, network="alternate", seed=0, steps=CONFIG["budget_steps"], **agent):
+def held_out_table(prep, network="alternate", seeds=CONFIG["seeds"],
+                   steps=CONFIG["budget_steps"], **agent):
     """
-    (fit on every earlier auction, player_war_table over all of them).
+    (the fits on every earlier auction, one per seed; player_war_table over
+    all auctions, the network features averaged over the seeds).
 
     The war model has to learn from what the network says about auctions it
     did not train on, so every earlier auction is held out once and refitted.
     """
-    def fit(p, n_draws):
+    def fit(p, seed, n_draws):
         if network == "default":
             return default_training(p, seed, steps)
         return double_training(p, seed, steps, n_draws, **agent)
 
     if network not in ("alternate", "default"):
         raise ValueError(f"network must be 'alternate' or 'default', not {network!r}")
-    result, features = fit(prep, 4000)
-    parts = [features]
-    for year in sorted(prep[0]["auction_year"].unique()):
-        parts.append(fit(hold_out(prep, year), 200)[1])
+    years, results, runs = sorted(prep[0]["auction_year"].unique()), [], []
+    for seed in seeds:
+        result, features = fit(prep, seed, 4000)
+        results.append(result)
+        runs.append(pd.concat([features, *(fit(hold_out(prep, y), seed, 200)[1] for y in years)],
+                              ignore_index=True))
     frame = pd.concat([prep[0], prep[1]], ignore_index=True)
     frame.attrs = dict(prep[0].attrs)
-    return result, PW.player_war_table(frame, network=pd.concat(parts, ignore_index=True))
+    priors = WAR_PRIORS if network == "alternate" else {}
+    return results, PW.player_war_table(frame, network=PW.mean_features(runs), **priors)
 
 
 def forecast_prices(table, year):
@@ -108,11 +140,12 @@ def add_mock_prices(forecast, mocks=None, weight=DEFAULT_WEIGHT):
 
 
 def price_auction(prep, year, mocks=None, weight=DEFAULT_WEIGHT, network="alternate",
-                  seed=0, steps=CONFIG["budget_steps"], **agent):
+                  seeds=CONFIG["seeds"], steps=CONFIG["budget_steps"], **agent):
     """One row per sold lot of `year`: network_price (after the limits),
     price_median (after the war model), final_price (after the mock prices)
-    and the other columns of player_war.network_first_forecast."""
-    _, table = held_out_table(prep, network, seed, steps, **agent)
+    and the other columns of player_war.network_first_forecast. weight: learn
+    it from earlier forecasts with mock_prices.fit_weight."""
+    _, table = held_out_table(prep, network, seeds, steps, **agent)
     names = prep[1].drop_duplicates("auction_order")[["auction_order", "playerName"]]
     forecast = forecast_prices(table, year).drop(columns=["playerName"], errors="ignore")
     return add_mock_prices(forecast.merge(names, on="auction_order", how="left",

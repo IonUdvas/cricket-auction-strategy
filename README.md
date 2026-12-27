@@ -233,13 +233,16 @@ The alternate method splits it in two:
 * a **bidding agent** (`valuation_model/bidding_agent.py`), which learns by
   reinforcement to collect the most value plus money left, less a penalty per
   role left empty. The penalty is what a sold player costs on average (about
-  2.8% of the purse), because the place still has to be filled. Its limit is
-  the price at which buying and passing are worth the same.
+  2.8% of the purse): the base price of whoever fills the place, plus what is
+  lost by not having the usual player. A role's places are what most teams
+  ended earlier auctions with. The agent's limit is the price at which buying
+  and passing are worth the same.
 
 `src/rl_double_training.train_rl_double` trains them in turns: fit the values
 to the recorded bids, learn the best policy for those values, read the value
 behind each bid off that policy, refit the values. `follow` is how closely real
-teams keep to the policy.
+teams keep to the policy, with one share for mega and one for mini auctions
+(`fit_follow`, from the held-out bid losses of `follow_losses`).
 
 To forecast, values become limits, the lot goes for the second-highest limit
 (`valuation_model/ceilings.py`), and the same war model as the default
@@ -250,12 +253,15 @@ from src.alternate_model import price_auction
 prices = price_auction(prep, 2026)          # prep from prepare_holdout_data
 ```
 
-`price_auction(..., mocks="mock_prices.csv", weight=0.6)` also moves each price
+`price_auction(..., mocks="mock_prices.csv", weight=0.73)` also moves each price
 part of the way to his price in mock auctions (`valuation_model/mock_prices.py`).
 It is optional: a player without a mock price keeps his price exactly.
 
+The weight is learned from earlier auctions (`fit_weight`); 0.73 is what 2023
+to 2026 give. Each forecast averages three training runs.
+
 Settings are the `rl_double` block of the config. Nothing uses this method
-unless it is called.
+unless it is called. Results: `docs/RESULTS.md`.
 
 ---
 
