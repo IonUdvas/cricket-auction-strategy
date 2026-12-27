@@ -253,12 +253,15 @@ from src.alternate_model import price_auction
 prices = price_auction(prep, 2026)          # prep from prepare_holdout_data
 ```
 
-`price_auction(..., mocks="mock_prices.csv", weight=0.6)` also moves each price
+`price_auction(..., mocks="mock_prices.csv", weight=0.73)` also moves each price
 part of the way to his price in mock auctions (`valuation_model/mock_prices.py`).
 It is optional: a player without a mock price keeps his price exactly.
 
+The weight is learned from earlier auctions (`fit_weight`); 0.73 is what 2023
+to 2026 give. Each forecast averages three training runs.
+
 Settings are the `rl_double` block of the config. Nothing uses this method
-unless it is called.
+unless it is called. Results: `docs/RESULTS.md`.
 
 ---
 

@@ -344,3 +344,15 @@ def test_network_price_is_the_median_of_the_simulated_auction():
     assert low == 0.0                                   # one bidder at most: base
     assert high == pytest.approx(2.7, abs=0.15)         # the lower of two near 3
     assert NETWORK_PRICE not in PlayerWarModel().features
+
+
+def test_the_shrinkage_can_be_set():
+    f = _frame()
+    tags = _tag_table(f["playerId"].nunique())
+    usual = player_war_table(f, tags)
+    pd.testing.assert_frame_equal(usual, player_war_table(f, tags, prior_lots=10, prior_balls=120))
+    more = player_war_table(f.assign(bat_runs=60.0, bat_balls=30.0), tags, prior_lots=30, prior_balls=240)
+    less = player_war_table(f.assign(bat_runs=60.0, bat_balls=30.0), tags)
+    assert (more["pl_strike_rate"] < less["pl_strike_rate"]).all()
+    a, b = more["share_contested_so_far"].abs(), less["share_contested_so_far"].abs()
+    assert (a <= b).all() and (a < b).any()

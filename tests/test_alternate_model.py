@@ -273,3 +273,38 @@ def test_settings_are_put_back_after_a_fit():
             assert T.config["model"]["shared_effect"] is CONFIG["shared_effect"]
             raise RuntimeError
     assert T.config["training"].get("budget_steps") == before
+
+
+def test_held_out_table_averages_the_seeds(monkeypatch):
+    """One fit per seed and auction; the war model reads the mean of the runs."""
+    import src.alternate_model as AM
+
+    lots = pd.DataFrame({"auction_year": [2023, 2023, 2024], "auction_order": [0, 1, 0]})
+    prep = (lots.iloc[:2], lots.iloc[2:])
+    fitted, seen = [], {}
+
+    def fit(p, seed, *_, **__):
+        year = int(p[1]["auction_year"].iloc[0])
+        fitted.append((seed, year))
+        # The rows come back in another order for one seed.
+        return f"run {seed}", p[1].assign(nn_top1=float(seed)).iloc[::-1 if seed else 1]
+
+    monkeypatch.setattr(AM, "double_training", fit)
+    monkeypatch.setattr(AM, "default_training", fit)
+    monkeypatch.setattr(AM, "hold_out", lambda p, y: (None, p[0][p[0]["auction_year"] == y]))
+    monkeypatch.setattr(AM.PW, "player_war_table", lambda f, network, **k: seen.update(k) or network)
+
+    results, table = AM.held_out_table(prep, seeds=(0, 1))
+    assert results == ["run 0", "run 1"]
+    assert fitted == [(0, 2024), (0, 2023), (1, 2024), (1, 2023)]
+    assert len(table) == 3 and (table["nn_top1"] == 0.5).all()
+    assert seen == AM.WAR_PRIORS
+
+    seen.clear()
+    AM.held_out_table(prep, network="default", seeds=(0,))
+    assert seen == {}                      # the default network keeps its war model
+
+
+def test_config_and_code_agree_on_the_agent():
+    given = yaml.safe_load((Path(__file__).parents[1] / "configs/default.yaml").read_text())["rl_double"]
+    assert given["follow"] == AGENT_DEFAULTS["follow"] == {"mega": 0.0, "mini": 0.47}

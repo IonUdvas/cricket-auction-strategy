@@ -103,13 +103,13 @@ _OPTIONAL = ("venue_bat_fit_home", "venue_bowl_fit_home")
 ########################################################################
 
 
-def player_features(frame):
+def player_features(frame, prior_balls=_PRIOR_BALLS):
     """
     PLAYER_FEATURES for every lot of a training/validation frame (one row
     per lot and team; the player columns repeat over a lot's teams), with
     auction_year and auction_order. The venue columns read as 0 when the
     build does not have them (venue_impact off); any other missing column
-    raises.
+    raises. prior_balls: the weight of a typical rate in a career rate.
     """
     f = frame.drop_duplicates(LOT)
 
@@ -119,7 +119,7 @@ def player_features(frame):
         return pd.to_numeric(f[name], errors="coerce").fillna(0.0).to_numpy(float)
 
     def rate(count, balls, typical):
-        return (count + _PRIOR_BALLS * _TYPICAL[typical]) / (balls + _PRIOR_BALLS)
+        return (count + prior_balls * _TYPICAL[typical]) / (balls + prior_balls)
 
     faced, bowled = col("bat_balls"), col("bowl_balls")
     age = np.where((col("age_is_missing") > 0.5) | (col("age") <= 0),
@@ -194,13 +194,18 @@ def network_features(predictions, n_draws=2000):
 def mean_network_features(predictions, n_draws=2000):
     """network_features averaged over a list of prediction frames, one per
     seed. Every frame must cover the same lots."""
-    parts = [network_features(p, n_draws).set_index(LOT) for p in predictions]
+    return mean_features([network_features(p, n_draws) for p in predictions])
+
+
+def mean_features(parts):
+    """The mean of several network_features tables, one per seed."""
+    parts = [p.set_index(LOT).sort_index() for p in parts]
     if any(not p.index.equals(parts[0].index) for p in parts):
         raise ValueError("the seeds' predictions cover different lots")
     return (sum(parts) / len(parts)).reset_index()
 
 
-def share_contested_so_far(table):
+def share_contested_so_far(table, prior_lots=_PRIOR_LOTS):
     """
     For every lot of a war_training_table, the share of the lots sold
     BEFORE it in the same auction that went above base, minus one half,
@@ -210,25 +215,27 @@ def share_contested_so_far(table):
     for _, g in table.sort_values("auction_order").groupby("auction_year"):
         sold = g["sold"].cumsum() - g["sold"]
         contested = g["contested"].cumsum() - g["contested"]
-        out[g.index] = (contested - 0.5 * sold) / (sold + _PRIOR_LOTS)
+        out[g.index] = (contested - 0.5 * sold) / (sold + prior_lots)
     return out
 
 
-def player_war_table(frame, tag_table=None, network=None, **array_kwargs):
+def player_war_table(frame, tag_table=None, network=None, prior_lots=_PRIOR_LOTS,
+                     prior_balls=_PRIOR_BALLS, **array_kwargs):
     """
     One row per lot of `frame` (the training frame, the report edition's,
     or both): war_training_table's market features and outcomes, how the
     auction has gone so far, the player features and, given `network` (network_features of OUT-OF-SAMPLE
     predictions), the network's. A lot no team could bid on has no network
     row; it gets the edition's means. tag_table: default, each edition's own
-    tags from the frame (tag_tables_by_edition).
+    tags from the frame (tag_tables_by_edition). prior_lots, prior_balls: see
+    share_contested_so_far and player_features.
     """
     if tag_table is None:
         tag_table = tag_tables_by_edition(frame)
     t = war_training_table(frame, tag_table, **array_kwargs)
-    t = t.drop(columns="mega").merge(player_features(frame), on=LOT, how="left",
+    t = t.drop(columns="mega").merge(player_features(frame, prior_balls), on=LOT, how="left",
                                      validate="one_to_one")
-    t[SO_FAR_FEATURES[0]] = share_contested_so_far(t)
+    t[SO_FAR_FEATURES[0]] = share_contested_so_far(t, prior_lots)
     if network is not None:
         t = t.merge(network, on=LOT, how="left", validate="one_to_one")
         nn = [c for c in (*NETWORK_FEATURES, NETWORK_PRICE) if c in t.columns]

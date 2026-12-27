@@ -66,7 +66,7 @@ AGENT_DEFAULTS = {
                             # rest is the network not knowing
     # How closely real teams follow the best policy: log(value / bid) is
     # this share of the agent's. One number, or one per kind of auction.
-    "follow": {"mega": 0.10, "mini": 0.49},
+    "follow": {"mega": 0.0, "mini": 0.47},
     "clip": 1.5,            # bound on |log(value / bid)|
     "paths": 200,           # simulated auctions per edition
     "iterations": 12,       # policy iterations from scratch
