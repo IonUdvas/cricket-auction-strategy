@@ -241,6 +241,12 @@ The alternate method splits it in two:
   adjustment is recomputed at every lot, for the team and its rivals
   (`valuation_model/needs.py`).
 
+The bidding-war model and the mocks move the price after the auction is
+simulated. `valuation_model/market_update.py` then finds the one factor for all
+teams' values of a player at which the simulated auction gives that final price,
+and reports values and limits before and after. It changes no price and needs no
+retraining: `python -m valuation_model.market_update for_frontend`.
+
 `src/rl_double_training.train_rl_double` trains them in turns: fit the values
 to the recorded bids, learn the best policy for those values, read the value
 behind each bid off that policy, refit the values. `follow` is how closely real

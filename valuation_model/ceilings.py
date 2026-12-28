@@ -78,12 +78,59 @@ def simulate_market(frame, bids=None, values=None, n_draws=4000, seed=0):
     return pd.DataFrame(rows)
 
 
+class LotAuction:
+    """
+    One lot's simulated auction with its draws fixed: rows of the teams that
+    can bid, and the curves (indexed by the rows' index) from value to limit.
+    Limits are in log price over base. A value too small for any bid sits as
+    far below base as it falls short of the value a bid at base needs.
+    """
+
+    def __init__(self, rows, bids, values, n_draws=2000):
+        g = rows.sort_values("team")
+        self.base = float(g["basePrice"].iloc[0])
+        lb = np.log(self.base)
+        self.curves = [(np.log(values[j]), np.log(bids[j]) - lb) for j in g.index]
+        self.mu = g["predicted_mu_effective"].to_numpy(float)
+        self.sigma = g["predicted_sigma"].to_numpy(float)
+        self.tau = float(g["predicted_tau"].mean()) if "predicted_tau" in g else 0.0
+        rng = np.random.default_rng([int(g["auction_year"].iloc[0]), int(g["auction_order"].iloc[0])])
+        self.values = (self.mu + self.sigma * rng.standard_normal((n_draws, len(g)))
+                       + self.tau * rng.standard_normal((n_draws, 1)))
+
+    def ceilings(self, lv):
+        return np.stack([
+            np.where(lv[..., k] < x[0], lv[..., k] - x[0],
+                     np.interp(lv[..., k], x, y))
+            for k, (x, y) in enumerate(self.curves)], axis=-1)
+
+    def highest(self, shift=0.0):
+        """(highest, second-highest) limit in every draw where the lot sells,
+        all log values moved by `shift`."""
+        top = -np.sort(-self.ceilings(self.values + shift), axis=1)
+        top = top[top[:, 0] >= -1e-12]
+        return top[:, 0], top[:, 1] if len(self.mu) > 1 else np.full(len(top), -np.inf)
+
+    def price(self, shift=0.0):
+        """Median log price over base of the draws where the lot sells."""
+        second = self.highest(shift)[1]
+        return float(np.median(np.maximum(second, 0.0))) if len(second) else 0.0
+
+    def buyer_limit(self, shift=0.0):
+        """Median limit of the buyer, log over base; never below price()."""
+        first = self.highest(shift)[0]
+        return float(np.median(first)) if len(first) else 0.0
+
+    @property
+    def span(self):
+        """How far a team's middle value is from the ends of its curve, at most."""
+        return max(max(abs(x[0] - m), abs(x[-1] - m)) for (x, _), m in zip(self.curves, self.mu))
+
+
 def ceiling_network_features(frame, bids, values, n_draws=2000):
     """
     player_war.network_features read from CEILINGS instead of values: the
     war models learn from what teams would bid. Same columns, same draws.
-    A value too small for any bid sits as far below base as it falls short
-    of the value a bid at base needs.
     """
     from valuation_model.player_war import LOT, NETWORK_FEATURES, NETWORK_PRICE
 
@@ -91,33 +138,15 @@ def ceiling_network_features(frame, bids, values, n_draws=2000):
     able = eligible_rows(p) & np.isfinite(bids[:, 0])
     rows = []
     for (year, order), g in p[able].groupby(LOT, sort=True):
-        g = g.sort_values("team")
-        lb = np.log(float(g["basePrice"].iloc[0]))
-        curves = [(np.log(values[j]), np.log(bids[j]) - lb) for j in g.index]
-
-        def ceilings(lv):
-            return np.stack([
-                np.where(lv[..., k] < x[0], lv[..., k] - x[0],
-                         np.interp(lv[..., k], x, y))
-                for k, (x, y) in enumerate(curves)], axis=-1)
-
-        mu = g["predicted_mu_effective"].to_numpy(float)
-        sigma = g["predicted_sigma"].to_numpy(float)
-        tau = float(g["predicted_tau"].mean()) if "predicted_tau" in g else 0.0
-        rng = np.random.default_rng([int(year), int(order)])
-        draws = ceilings(mu + sigma * rng.standard_normal((n_draws, len(g)))
-                         + tau * rng.standard_normal((n_draws, 1)))
-        top = -np.sort(-draws, axis=1)
-        sells = top[:, 0] >= -1e-12
-        second = top[sells, 1] if len(g) > 1 else np.full(sells.sum(), -np.inf)
+        lot = LotAuction(g, bids, values, n_draws)
+        second = lot.highest()[1]
         war = second[second > 0]
-        chance = np.clip(len(war) / max(sells.sum(), 1), 0.005, 0.995)
-        best = -np.sort(-ceilings(mu))
+        chance = np.clip(len(war) / max(len(second), 1), 0.005, 0.995)
+        best = -np.sort(-lot.ceilings(lot.mu))
         rows.append({"auction_year": year, "auction_order": order,
                      "nn_top1": best[0], "nn_top2": best[min(1, len(best) - 1)],
-                     "nn_sigma": sigma.mean(), "nn_tau": tau,
+                     "nn_sigma": lot.sigma.mean(), "nn_tau": lot.tau,
                      "nn_war_logit": np.log(chance / (1 - chance)),
                      "nn_war_size": float(np.median(war)) if len(war) >= 10 else 0.0,
-                     NETWORK_PRICE: (float(np.median(np.maximum(second, 0.0)))
-                                     if sells.any() else 0.0)})
+                     NETWORK_PRICE: lot.price()})
     return pd.DataFrame(rows, columns=LOT + list(NETWORK_FEATURES) + [NETWORK_PRICE])
