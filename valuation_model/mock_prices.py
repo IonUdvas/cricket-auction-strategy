@@ -18,6 +18,32 @@ The same step, w * log(mock / ours), can be added to all ten teams' values
 wants him most, so the order of the teams does not change.
 
 w is learned from earlier auctions only (fit_weight).
+
+That rule averages two prices. The other way to use a mock is as NEWS, before
+the auction is simulated (MockNews). A team's log value for a player is
+
+    network value + u + own taste,      u ~ N(0, tau^2)
+
+where u is what every team sees and the model's inputs do not. A mock price
+says something about u and nothing about which team wants him most:
+
+    log mock price = log price(u) + error,   error ~ N(0, miss^2)
+
+price(u) is the model's own simulated price when every value moves by u. Bayes'
+rule on a grid of u gives the shift and spread that replace 0 and tau. Where
+the price moves one for one with u they are the textbook ones, with trust
+rho = tau^2 / (tau^2 + miss^2):
+
+    shift = rho * (log mock - log price(0)),   spread = tau * sqrt(1 - rho)
+
+At base price and where purses bind the price moves less than u; the grid
+handles both, the short formula does not. miss is the typical size (root mean
+square) of log(mock / real price) in EARLIER auctions (learn_trust). In the
+first auction with mocks the trust is one half.
+
+Mocks overshoot on average, but on players who end cheap and hardly on the
+expensive ones, so the usual overshoot is not subtracted unless asked for
+(overshoot=True): it counts as part of the miss.
 """
 
 from __future__ import annotations
@@ -115,3 +141,92 @@ def fit_weight(price, mock_price, real_price, default=DEFAULT_WEIGHT):
     order = np.argsort(ratio)
     half = np.searchsorted(np.cumsum(size[order]), size.sum() / 2)
     return float(np.clip(ratio[order][half], 0.0, 1.0))
+
+
+def learn_trust(lots, years, overshoot=False):
+    """
+    {year: (overshoot, miss)} for forecasting each of `years`, from the sold
+    lots of the auctions before it: auction_year, mock_price (nan without
+    one) and price, the real one. overshoot is 0 unless asked for; then it is
+    the mean of log(mock / real) and miss the spread around it. miss is None
+    when at most one earlier sale had a mock price: MockNews then trusts the
+    mocks by one half.
+    """
+    has = lots[lots["mock_price"].notna() & lots["price"].notna()]
+    gap = np.log(has["mock_price"].astype(float) / has["price"].astype(float))
+    out = {}
+    for year in years:
+        past = gap[has["auction_year"] < year]
+        usual = float(past.mean()) if overshoot and len(past) > 1 else 0.0
+        out[int(year)] = (usual, float(np.sqrt(((past - usual) ** 2).mean()))
+                          if len(past) > 1 else None)
+    return out
+
+
+class MockNews:
+    """
+    Moves the shared part of every team's value to what a mock price says.
+
+    lots: auction_year, auction_order and mock_price of the lots with a mock.
+    trust: learn_trust's {year: (overshoot, miss)}.
+
+    Calling it on a prediction frame, with the curves from value to limit of
+    its rows, returns the frame with predicted_mu and predicted_mu_effective
+    moved by the shift and predicted_tau replaced by the spread. Everything
+    after it reads the frame as before. A lot without a mock is untouched.
+    Two columns keep what was done: mock_shift and tau_before_mock.
+    """
+
+    POINTS = 101        # of the grid of u, from -5 to 5 tau
+
+    def __init__(self, lots, trust):
+        has = lots[lots["mock_price"].notna()]
+        self.mock = {(int(y), int(o)): float(m) for y, o, m in
+                     has[["auction_year", "auction_order", "mock_price"]].to_numpy()}
+        self.trust = {int(y): t for y, t in trust.items()}
+
+    @staticmethod
+    def posterior(price, tau, mock, overshoot, miss):
+        """
+        (shift, spread) of u. price: log simulated price at every grid point;
+        mock: log mock price; both over the same base price.
+        """
+        z = np.linspace(-5, 5, MockNews.POINTS)
+        miss = tau if miss is None else miss
+        log_p = -0.5 * z ** 2 - 0.5 * ((mock - overshoot - price) / miss) ** 2
+        p = np.exp(log_p - log_p.max())
+        p /= p.sum()
+        shift = tau * (p @ z)
+        return float(shift), float(np.sqrt(p @ (tau * z - shift) ** 2))
+
+    def __call__(self, frame, bids, values, n_draws=2000):
+        from valuation_model.ceilings import LotAuction
+        from valuation_model.lookahead_backtest import eligible_rows
+
+        lot = list(zip(frame["auction_year"].astype(int), frame["auction_order"].astype(int)))
+        rows = {}
+        for i, key in enumerate(lot):
+            if key in self.mock:
+                rows.setdefault(key, []).append(i)
+        able = eligible_rows(frame) & np.isfinite(bids[:, 0])
+        mu, inner, tau = (frame[c].to_numpy(float).copy() for c in
+                          ("predicted_mu_effective", "predicted_mu", "predicted_tau"))
+        before, moved = tau.copy(), np.zeros(len(frame))
+        plain = frame.reset_index(drop=True).assign(predicted_tau=0.0)
+        for key, ix in rows.items():
+            ix = np.array(ix)
+            can, t = ix[able[ix]], float(tau[ix].mean())
+            if not len(can) or t <= 0:
+                continue
+            auction = LotAuction(plain.iloc[can], bids, values, n_draws)
+            price = np.array([auction.price(t * z) for z in np.linspace(-5, 5, self.POINTS)])
+            shift, spread = self.posterior(price, t, np.log(self.mock[key] / auction.base),
+                                           *self.trust.get(key[0], (0.0, None)))
+            mu[ix] += shift
+            inner[ix] += shift
+            moved[ix] = shift
+            tau[ix] = spread
+        out = frame.assign(predicted_mu_effective=mu, predicted_mu=inner, predicted_tau=tau,
+                           mock_shift=moved, tau_before_mock=before)
+        out.attrs = dict(frame.attrs)
+        return out

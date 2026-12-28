@@ -338,14 +338,36 @@ def policy_curves(frame, editions, agent, clip, points=CURVE_POINTS):
     return bids, values
 
 
-def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose=True):
+def spending_curves(frame, tags, min_squad, points=CURVE_POINTS):
+    """policy_curves before there is an agent: a team pays what the player is
+    worth to it, up to the most its purse allows."""
+    bids = np.full((len(frame), points), np.nan)
+    years = frame["auction_year"].to_numpy()
+    for y in sorted(set(years)):
+        index = np.flatnonzero(years == y)
+        f = frame.iloc[index].reset_index(drop=True)
+        arr = EditionArrays(f, edition_tags(tags, y), min_squad_size=min_squad)
+        i = f["auction_order"].map({o: i for i, o in enumerate(arr.order)}).to_numpy()
+        k = f["team"].map({t: k for k, t in enumerate(arr.teams)}).to_numpy()
+        base = arr.base[i]
+        top = np.maximum(arr.max_bid[i, k], base * 1.001)
+        bids[index] = base[:, None] * (top / base)[:, None] ** np.linspace(0, 1, points)
+    bids[~eligible_rows(frame)] = np.nan
+    return bids, bids.copy()
+
+
+def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose=True,
+                    news=None):
     """
     The loop in the module docstring, on `prep` from prepare_holdout_data.
     start: a round-0 result (this function's `rl_start`) to share between
     settings.
+    news: a mock_prices.MockNews. The value networks never see it: it moves
+    their answers, so the agent practises in auctions that have heard the
+    mocks, and the held-out values, prices and bid loss have heard them too.
 
     Returns the kept round's train_from_prepared result (`val_predictions`
-    are VALUES), plus rl_history, rl_agent, rl_curves (price and value per
+    are VALUES), plus rl_first (round 0's held-out values), rl_history, rl_agent, rl_curves (price and value per
     held-out row), rl_values (that frame with team state), rl_market.
     """
     cfg = cfg if cfg is not None else T.config
@@ -392,7 +414,11 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
     began = time.time()
     start = start or value_step(lower, upper)
     (tr, phi_tr), (va, phi_va) = frames(start)
-    market = record(0, lot_nll(tr, lower, upper), va, val_bounds, None, np.nan, began)
+    train_loss = lot_nll(tr, lower, upper)
+    if news is not None:
+        tr, va = (news(f, *spending_curves(f, tags, min_squad)) for f in (tr, va))
+    market = record(0, train_loss, va, val_bounds, None, np.nan, began)
+    first = va
     if settings["role_targets"] is None:
         targets = role_targets(train_df, tags)
     else:
@@ -437,6 +463,10 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
         (tr, phi_tr), (va, phi_va) = frames(result)
         train_loss = lot_nll(tr, lo, up)
         curves = policy_curves(va, ed_va, agent, clip)
+        if news is not None:
+            va = news(va, *curves)
+            if round_ < int(settings["rounds"]):
+                tr = news(tr, *policy_curves(tr, ed_tr, agent, clip))
         bounds = value_intervals(ed_va, agent, *val_bounds, clip)
         moved = np.log(lo / lower)[informative]
         market = record(round_, train_loss, va, bounds, curves, change, began, agent,
@@ -452,5 +482,5 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
     out.update(rl_history=pd.DataFrame(history), rl_agent=agent, rl_curves=best["curves"],
                rl_values=best["values"], rl_market=best["market"], rl_settings={
                    **settings, **penalty, "role_targets": dict(zip(ROLES, targets))},
-               rl_start=start)
+               rl_start=start, rl_first=first)
     return out
