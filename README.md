@@ -236,7 +236,10 @@ The alternate method splits it in two:
   2.8% of the purse): the base price of whoever fills the place, plus what is
   lost by not having the usual player. A role's places are what most teams
   ended earlier auctions with. The agent's limit is the price at which buying
-  and passing are worth the same.
+  and passing are worth the same. It practises in simulated auctions where what
+  a player is worth follows the squad held at that moment: the network's needs
+  adjustment is recomputed at every lot, for the team and its rivals
+  (`valuation_model/needs.py`).
 
 `src/rl_double_training.train_rl_double` trains them in turns: fit the values
 to the recorded bids, learn the best policy for those values, read the value

@@ -12,7 +12,7 @@ from input_creation_2.archetypes import ARCHETYPE_TARGETS
 from src import training as T
 from src.alternate_model import CONFIG, forecast_prices, settings
 from src.rl_double_training import (
-    AGENT_DEFAULTS, Edition, _later_values, agent_settings, average_price, fit_follow,
+    AGENT_DEFAULTS, Edition, agent_settings, average_price, fit_follow,
     follow_of, lot_nll, role_targets, without_purse)
 from valuation_model.bidding_agent import Agent, Game, simulate_rivals
 from valuation_model.ceilings import simulate_market
@@ -147,13 +147,6 @@ def test_config_block_and_defaults_agree():
     assert yaml.safe_load(text)["rl_double"] == AGENT_DEFAULTS
     with pytest.raises(ValueError, match="penalti"):
         agent_settings({"rl_double": {"penalties": 1}})
-
-
-def test_later_values_use_the_training_adjustment_only():
-    f, _ = edition()
-    train = f.assign(predicted_mu_effective=f["predicted_mu"] + 0.2)
-    held = f.assign(predicted_mu_effective=f["predicted_mu"] + 5.0)
-    assert np.allclose(_later_values(train, held)[1]["predicted_mu"], f["predicted_mu"] + 0.2)
 
 
 def test_the_value_network_does_not_see_the_purse():
