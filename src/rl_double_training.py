@@ -12,6 +12,9 @@ price to bid for him, learned in turns from the same bids.
   round 0  fit the value network to the recorded bids as they stand. It
            also says how the other teams bid in the agent's auctions, and
            is not changed for that purpose again.
+           In the simulated auctions the part of a value that depends on
+           needs and on the state of the auction, phi, is worked out at every
+           lot from the squads held there, for the agent and its rivals.
   agent    learn the best policy for the current values.
   value    a bid interval [l, u) is the best response of values in
            [v(l), v(u)): refit the value network to those.
@@ -24,6 +27,12 @@ reward, so a bid is explained by a high value or by a policy that has a
 reason to pay up, never by a policy bent to fit. The penalty is not tuned
 either: an empty place costs what an average player costs (average_price),
 and a place counts only if most teams fill it (role_targets).
+
+Needs enter twice, for two things. phi is what a player adds to the squad as
+it stands when he is bought, read from bids. The penalty is what a place
+costs that is still empty when the auction ends, and is charged only then.
+The values the forecast uses are refitted after the agent's part has been
+taken out of the bids, so what the agent explains is not in phi as well.
 """
 
 from __future__ import annotations
@@ -47,6 +56,7 @@ from valuation_model.lookahead import ROLES, role_penalty_vector
 from valuation_model.lookahead_backtest import eligible_rows, market_metrics
 from valuation_model.lookahead_replay import EditionArrays
 from valuation_model.losses import SharedEffectIntervalLoss
+from valuation_model.needs import HELD, KINDS, NeedsEffect
 from valuation_model.war_model import edition_tags
 
 
@@ -211,20 +221,27 @@ def fit_follow(losses):
             for k in ("mega", "mini")}
 
 
-def _later_values(train, held_out):
+def value_frame(result, which):
     """
-    Both frames with the location used for lots still to come: the
-    intrinsic value plus the TRAINING editions' average adjustment. log phi
-    of a later lot itself moves with purchases not made yet.
+    (season_frame of a fit's "train_dataset" or "val_dataset" with the squads,
+    year -> NeedsEffect of that edition). `predicted_mu` is the part of the
+    value without phi; the effect gives phi at any squad.
     """
-    shift = float(np.mean(train["predicted_mu_effective"] - train["predicted_mu"]))
-    return tuple(f.assign(predicted_mu=f["predicted_mu"] + shift) for f in (train, held_out))
+    data, model = result[which], result["model"]
+    device = next(model.parameters()).device
+    frame = season_frame(model, data, device, result["price_normalisation"])
+    rows = data.training_df
+    frame = frame.assign(**{c: rows[c].to_numpy(float) for c in KINDS.values()})
+    years = rows["auction_year"].to_numpy()
+    return frame, lambda y: NeedsEffect(model, data.scalers, rows[years == y])
 
 
 class Edition:
-    """One auction edition: its game, its simulated market, its rows."""
+    """One auction edition: its game, its simulated market, its rows.
+    needs: year -> NeedsEffect (value_frame); None leaves phi out."""
 
-    def __init__(self, frame, tags, year, index, min_squad, settings, seed, targets=None):
+    def __init__(self, frame, tags, year, index, min_squad, settings, seed, targets=None,
+                 needs=None):
         # `<role>_needed` counts down from ARCHETYPE_TARGETS; a lower target
         # takes the difference off.
         self.surplus = 0.0 if targets is None else np.array(
@@ -233,16 +250,22 @@ class Edition:
         self.unit = T.AUCTION_MAX_PURSES[int(year)] / 100.0
         self.index = index
         self.tags = edition_tags(tags, year)
-        self.min_squad = min_squad
+        self.min_squad, self.year = min_squad, int(year)
         arr = self.arrays(frame)
         start = dict(purse=arr.purse[0] / self.unit, slots=arr.slots[0],
                      overseas=arr.overseas_room[0], short=arr.squad_short[0],
                      deficit=arr.deficit[0])
+        f = frame.iloc[index]
+        squads = needs is not None
+        if squads:
+            start["held"] = np.stack([g[list(HELD)].to_numpy(float)[0] for _, g in
+                                      f.sort_values("auction_order").groupby("team")])
+        effect = needs(self.year) if squads else None
         mu = arr.mu - np.log(self.unit)
         self.game = Game(arr.base / self.unit, arr.roles, arr.overseas, mu, arr.sigma,
-                         arr.tau, mu, arr.sigma, arr.tau, start, arr.reserve / self.unit)
+                         arr.tau, mu, arr.sigma, arr.tau, start, arr.reserve / self.unit,
+                         effect, effect)
         self.market = simulate_rivals(self.game, int(settings["paths"]), seed)
-        f = frame.iloc[index]
         lot = {o: i for i, o in enumerate(arr.order)}
         team = {t: k for k, t in enumerate(arr.teams)}
         self.lot = f["auction_order"].map(lot).to_numpy()
@@ -251,7 +274,9 @@ class Edition:
         self.state = dict(purse=arr.purse[i, k] / self.unit, slots=arr.slots[i, k],
                           overseas=arr.overseas_room[i, k], short=arr.squad_short[i, k],
                           deficit=arr.deficit[i, k])
-        self.set_values(frame)
+        if squads:
+            self.state["held"] = f[list(HELD)].to_numpy(float)
+        self.set_values(frame, needs)
         self.most = arr.max_bid[i, k]
         self.base = arr.base[i]
 
@@ -261,14 +286,14 @@ class Edition:
         arr.deficit = np.maximum(arr.deficit - self.surplus, 0.0)
         return arr
 
-    def set_values(self, frame):
+    def set_values(self, frame, needs=None):
         arr = self.arrays(frame)
         # Spread the agent does not act on goes into the mean, shaded as in
         # valuation_model.lookahead.risk_adjusted_value.
         total = np.sqrt(arr.sigma ** 2 + arr.tau[:, None] ** 2)
         mean = arr.mu + (1 - self.taste) * (total ** 2 / 2 - 0.25 * total)
         self.game.set_values(mean - np.log(self.unit), self.taste * arr.sigma,
-                             self.taste * arr.tau)
+                             self.taste * arr.tau, needs(self.year) if needs else None)
 
     def values(self, agent, bids, clip):
         """(N, P) value behind (N, P) bids, in the edition's own money."""
@@ -278,10 +303,10 @@ class Edition:
         return bids * (best / bids) ** self.follow
 
 
-def _editions(frame, tags, min_squad, settings, seed, targets=None):
+def _editions(frame, tags, min_squad, settings, seed, targets=None, needs=None):
     years = frame["auction_year"].to_numpy()
     return [Edition(frame, tags, y, np.flatnonzero(years == y), min_squad, settings, seed,
-                    targets)
+                    targets, needs)
             for y in sorted(set(years))]
 
 
@@ -344,10 +369,7 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
                 (_with_bounds(train_df, lo, up), val_df, encoders, roles), seed=seed)
 
     def frames(result):
-        device = next(result["model"].parameters()).device
-        return tuple(season_frame(result["model"], result[d], device,
-                                  result["price_normalisation"])
-                     for d in ("train_dataset", "val_dataset"))
+        return tuple(value_frame(result, d) for d in ("train_dataset", "val_dataset"))
 
     history = []
 
@@ -369,14 +391,14 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
 
     began = time.time()
     start = start or value_step(lower, upper)
-    tr, va = frames(start)
+    (tr, phi_tr), (va, phi_va) = frames(start)
     market = record(0, lot_nll(tr, lower, upper), va, val_bounds, None, np.nan, began)
     if settings["role_targets"] is None:
         targets = role_targets(train_df, tags)
     else:
         targets = np.array([float(settings["role_targets"].get(r, 0)) for r in ROLES])
-    ed_tr, ed_va = (_editions(f, tags, min_squad, settings, seed0, targets)
-                    for f in _later_values(tr, va))
+    ed_tr, ed_va = (_editions(f, tags, min_squad, settings, seed0, targets, phi)
+                    for f, phi in ((tr, phi_tr), (va, phi_va)))
 
     usual = average_price(train_df)
     penalty = {k: usual if settings[k] is None else float(settings[k])
@@ -412,7 +434,7 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
         change = float(np.mean(np.abs(np.log(up / upper) - shift)))
         shift = np.log(up / upper)
         result = value_step(lo, up)
-        tr, va = frames(result)
+        (tr, phi_tr), (va, phi_va) = frames(result)
         train_loss = lot_nll(tr, lo, up)
         curves = policy_curves(va, ed_va, agent, clip)
         bounds = value_intervals(ed_va, agent, *val_bounds, clip)
@@ -422,9 +444,9 @@ def train_rl_double(prep, seed=None, cfg=None, start=None, n_draws=4000, verbose
         if best is not None and train_loss > best["loss"] - float(settings["tol"]):
             break
         best = dict(loss=train_loss, result=result, curves=curves, values=va, market=market)
-        for eds, f in zip((ed_tr, ed_va), _later_values(tr, va)):
+        for eds, f, phi in ((ed_tr, tr, phi_tr), (ed_va, va, phi_va)):
             for e in eds:
-                e.set_values(f)
+                e.set_values(f, phi)
 
     out = best["result"]
     out.update(rl_history=pd.DataFrame(history), rl_agent=agent, rl_curves=best["curves"],

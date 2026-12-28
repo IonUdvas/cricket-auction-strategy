@@ -14,7 +14,10 @@ expected total from lot i on,
     W_i(s) = E[ max( v + W_{i+1}(after buying at P),  W_{i+1}(s) ) ]
 
 over the player's value v to this team and the price P it takes to beat
-the others. The optimal action is therefore a reservation price: the c at
+the others. v depends on the squad: v = exp(mu + log phi + noise), with phi
+worked out at every lot from the squad held in that episode
+(valuation_model/needs.py), so a purchase also changes what later players
+are worth. The optimal action is therefore a reservation price: the c at
 which buying and passing are worth the same,
 
     v + W_{i+1}(after buying at c) = W_{i+1}(s).
@@ -22,7 +25,8 @@ which buying and passing are worth the same,
 W is a network, learned by policy iteration: play many auctions with the
 policy W implies, regress W on the totals obtained, repeat. The other
 teams' bids are drawn from a network fitted to real bids, with purses,
-slots and squads running down as they buy (simulate_rivals).
+slots and squads running down as they buy and phi following their squads
+(simulate_rivals).
 
 W is built to be increasing and concave in the purse, so the reservation
 price is unique and v(c) = W(s) - W(after buying at c), the value
@@ -41,6 +45,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
+from valuation_model.needs import wants
+
 
 HORIZONS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)   # % of purse
 
@@ -52,21 +58,29 @@ class Game:
     base (L,), roles (L, R) 0/1, overseas (L,) bool
     mu, sigma (L, K) and tau (L,): log value of each player to each team
     price_mu, price_sigma, price_tau: the same for how far teams bid
-    start: dict of (K,) arrays purse, slots, overseas, short and (K, R) deficit
+    start: dict of (K,) arrays purse, slots, overseas, short, (K, R) deficit
+        and (K, H) held, the players of each role and kind in the squad
+    needs, price_needs: valuation_model.needs.NeedsEffect, log phi to add to
+        mu and price_mu at a given squad; None adds nothing
     """
 
     def __init__(self, base, roles, overseas, mu, sigma, tau, price_mu, price_sigma,
-                 price_tau, start, reserve):
+                 price_tau, start, reserve, needs=None, price_needs=None):
         self.base = np.asarray(base, float)
         self.roles = np.asarray(roles, float)
         self.overseas = np.asarray(overseas, float)
         self._outlook = None
-        self.start, self.reserve = start, float(reserve)
+        L, R = self.roles.shape
+        self.gives = (price_needs or needs).gives if (price_needs or needs) else np.zeros((L, R + 4))
+        self.start = {"held": np.zeros((np.shape(mu)[1], self.gives.shape[1])), **start}
+        self.reserve, self.price_needs = float(reserve), price_needs
         self.price = tuple(np.asarray(a, float) for a in (price_mu, price_sigma, price_tau))
-        self.set_values(mu, sigma, tau)
+        self.expected = self.price[0]       # simulate_rivals: the mean log bid of each team
+        self.set_values(mu, sigma, tau, needs)
 
-    def set_values(self, mu, sigma, tau):
+    def set_values(self, mu, sigma, tau, needs=None):
         self.mu, self.sigma, self.tau = (np.asarray(a, float) for a in (mu, sigma, tau))
+        self.needs = needs
 
     @property
     def shape(self):
@@ -84,7 +98,7 @@ class Game:
         if self._outlook is not None:
             return self._outlook
         L, R = self.roles.shape
-        typical = np.maximum(np.exp(self.price[0].mean(axis=1)), self.base)
+        typical = np.maximum(np.exp(self.expected.mean(axis=1)), self.base)
         out = np.zeros((L + 1, 2 * R + 3))
         for i in range(L):
             r = self.roles[i:]
@@ -101,9 +115,9 @@ class Game:
 def simulate_rivals(game, paths=200, seed=0):
     """
     `paths` whole auctions in which every team bids as the bid network
-    says, within its purse, slots and overseas places. Returns, before
-    each lot, every team's state, the best bid of the OTHERS (at least
-    base), and the shared draw a of the lot.
+    says at the squad it holds by then, within its purse, slots and overseas
+    places. Returns, before each lot, every team's state, the best bid of
+    the OTHERS (at least base), and the shared draw a of the lot.
     """
     rng = np.random.default_rng(seed)
     L, K = game.shape
@@ -115,6 +129,7 @@ def simulate_rivals(game, paths=200, seed=0):
     beat = np.zeros((L, paths, K), np.float32)
     shared = rng.standard_normal((L, paths))
     rows = np.arange(paths)
+    expected = np.array(mu)
     for i in range(L):
         for k in s:
             log[k][i] = s[k]
@@ -122,7 +137,15 @@ def simulate_rivals(game, paths=200, seed=0):
         able = (s["slots"] > 0) & (most >= game.base[i] - 1e-9)
         if game.overseas[i]:
             able &= s["overseas"] > 0
-        bid = np.exp(mu[i] + sigma[i] * rng.standard_normal((paths, K))
+        location = mu[i]
+        if game.price_needs is not None:
+            want = wants(s["slots"], s["held"])
+            demand = np.repeat(want.sum(axis=1)[:, None], K, axis=1)
+            location = mu[i] + game.price_needs(
+                i, s["slots"].ravel(), s["overseas"].ravel(), s["held"].reshape(paths * K, -1),
+                demand.reshape(paths * K, -1)).reshape(paths, K)
+            expected[i] = location.mean(axis=0)
+        bid = np.exp(location + sigma[i] * rng.standard_normal((paths, K))
                      + tau[i] * shared[i][:, None])
         bid = np.where(able, np.minimum(bid, most), 0.0)
         order = np.argsort(-bid, axis=1)
@@ -138,6 +161,8 @@ def simulate_rivals(game, paths=200, seed=0):
         s["overseas"][r, k] -= game.overseas[i]
         s["short"][r, k] = np.maximum(s["short"][r, k] - 1, 0)
         s["deficit"][r, k] = np.maximum(s["deficit"][r, k] - game.roles[i], 0)
+        s["held"][r, k] += game.gives[i]
+    game.expected, game._outlook = expected, None
     return log, beat, shared
 
 
@@ -147,13 +172,15 @@ class PositionValue(nn.Module):
     a_h >= 0: increasing and concave in the purse B for every x.
     """
 
-    def __init__(self, num_roles, num_outlook, role_penalty, squad_penalty, hidden=64):
+    def __init__(self, num_roles, num_outlook, role_penalty, squad_penalty, hidden=64,
+                 num_held=None):
         super().__init__()
+        num_held = num_roles + 4 if num_held is None else num_held
         self.register_buffer("role_penalty", torch.as_tensor(role_penalty, dtype=torch.float32))
         self.squad_penalty = float(squad_penalty)
         self.money_weight = 1.0
         self.register_buffer("horizons", torch.tensor(HORIZONS))
-        self.body = nn.Sequential(nn.Linear(num_roles + 3 + num_outlook, hidden), nn.SiLU(),
+        self.body = nn.Sequential(nn.Linear(num_roles + 3 + num_held + num_outlook, hidden), nn.SiLU(),
                                   nn.Linear(hidden, hidden), nn.SiLU())
         self.head = nn.Linear(hidden, 1 + len(HORIZONS))
         nn.init.zeros_(self.head.weight)
@@ -162,10 +189,10 @@ class PositionValue(nn.Module):
     def gaps(self, deficit, short):
         return (deficit * self.role_penalty).sum(-1) + self.squad_penalty * short
 
-    def curve(self, slots, overseas, short, deficit, outlook):
+    def curve(self, slots, overseas, short, deficit, held, outlook):
         """(constant, a, open): W as a function of the purse alone."""
         x = torch.cat([deficit, (slots / 25)[:, None], (overseas / 8)[:, None],
-                       (short / 18)[:, None], outlook], dim=1)
+                       (short / 18)[:, None], held / 8, outlook], dim=1)
         h = self.head(self.body(x))
         still = ((slots > 0) & (outlook.abs().sum(1) > 0)).float()
         const = still * 4 * h[:, 0] - self.gaps(deficit, short)
@@ -201,6 +228,9 @@ class Agent:
         exp(+-explore). Returns the states visited and the totals obtained.
         """
         log, beat, shared = market
+        if game.needs is not None:
+            others = wants(log["slots"], log["held"])          # (L, paths, K, R)
+            others = others.sum(axis=2)[:, :, None] - others   # without the team itself
         rng = self.rng
         L, K = game.shape
         n = episodes
@@ -211,7 +241,7 @@ class Agent:
         s["purse"] = s["purse"] * torch.tensor(
             np.exp(rng.uniform(-explore, explore, n)), dtype=torch.float32)
         look = torch.tensor(game.outlook(), dtype=torch.float32)
-        roles = torch.tensor(game.roles, dtype=torch.float32)
+        roles, gives = (torch.tensor(a, dtype=torch.float32) for a in (game.roles, game.gives))
         reward = np.zeros((L + 1, n), np.float32)
         seen = {k: np.zeros((L,) + tuple(v.shape), np.float32) for k, v in s.items()}
         z = rng.standard_normal((L, n))
@@ -226,18 +256,23 @@ class Agent:
                 if not len(on):
                     continue
                 t = torch.as_tensor(on)
-                v = np.exp(game.mu[i, team[on]] + game.sigma[i, team[on]] * z[i, on]
+                location = game.mu[i, team[on]]
+                if game.needs is not None:
+                    squad = [s[k].numpy()[on] for k in ("slots", "overseas", "held")]
+                    location = location + game.needs(
+                        i, *squad, others[i, path[on], team[on]] + wants(squad[0], squad[2]))
+                v = np.exp(location + game.sigma[i, team[on]] * z[i, on]
                            + game.tau[i] * shared[i, path[on]])
                 price = beat[i, path[on], team[on]]
-                purse, slots, seas, short, deficit = (
-                    s[k][t] for k in ("purse", "slots", "overseas", "short", "deficit"))
+                purse, slots, seas, short, deficit, held = (
+                    s[k][t] for k in ("purse", "slots", "overseas", "short", "deficit", "held"))
                 most = purse - game.reserve * (short - 1).clamp(min=0)
                 able = (torch.tensor(price) <= most)
                 if game.overseas[i]:
                     able &= seas > 0
                 gain = self.gain(torch.tensor(v, dtype=torch.float32), torch.tensor(price),
-                                 purse, slots, seas, short, deficit, roles[i],
-                                 float(game.overseas[i]), look[i + 1])
+                                 purse, slots, seas, short, deficit, held, roles[i],
+                                 gives[i], float(game.overseas[i]), look[i + 1])
                 buy = (able & (gain >= 0)).numpy()
                 b, tb = on[buy], t[torch.as_tensor(buy)]
                 reward[i, b] = v[buy]
@@ -246,6 +281,7 @@ class Agent:
                 s["overseas"][tb] -= float(game.overseas[i])
                 s["short"][tb] = (s["short"][tb] - 1).clamp(min=0)
                 s["deficit"][tb] = (s["deficit"][tb] - roles[i]).clamp(min=0)
+                s["held"][tb] += gives[i]
             reward[L] = (self.net.money_weight * s["purse"] - self.net.gaps(s["deficit"], s["short"])).numpy()
         total = np.cumsum(reward[::-1], axis=0)[::-1][:L]
         lot, ep = np.nonzero((np.arange(L)[:, None] >= first[None]) & (seen["slots"] > 0))
@@ -256,12 +292,12 @@ class Agent:
         out["left_short"] = float(s["deficit"].sum(1)[: n // 8].mean())
         return out
 
-    def gain(self, v, price, purse, slots, seas, short, deficit, roles, overseas, look):
+    def gain(self, v, price, purse, slots, seas, short, deficit, held, roles, gives, overseas, look):
         """Buying at `price` less passing."""
         look = look.expand(len(v), -1)
-        stay = self.net.at(self.net.curve(slots, seas, short, deficit, look), purse)
+        stay = self.net.at(self.net.curve(slots, seas, short, deficit, held, look), purse)
         after = self.net.curve(slots - 1, seas - overseas, (short - 1).clamp(min=0),
-                               (deficit - roles).clamp(min=0), look)
+                               (deficit - roles).clamp(min=0), held + gives, look)
         return v + self.net.at(after, purse - price) - stay
 
     # ---- learning -----------------------------------------------------
@@ -270,7 +306,7 @@ class Agent:
               steps=250, batch=2048):
         """Policy iteration over all `games` at once; the last three rounds of play are kept."""
         memory = []
-        fields = ("purse", "slots", "overseas", "short", "deficit", "outlook", "total")
+        fields = ("purse", "slots", "overseas", "short", "deficit", "held", "outlook", "total")
         for it in range(iterations):
             played = [self.play(g, m, episodes) for g, m in zip(games, markets)]
             fresh = {}
@@ -289,7 +325,7 @@ class Agent:
             running = 0.0
             for _ in range(steps):
                 ix = torch.tensor(self.rng.integers(0, n, batch))
-                w = self.net.at(self.net.curve(*(data[k][ix] for k in fields[1:6])),
+                w = self.net.at(self.net.curve(*(data[k][ix] for k in fields[1:7])),
                                 data["purse"][ix])
                 loss = nn.functional.huber_loss(w, data["total"][ix], delta=10.0)
                 self.opt.zero_grad()
@@ -308,20 +344,21 @@ class Agent:
         """
         (N, P) value behind each bid of (N, P) `bids` (increasing along P)
         for N (lot, team) rows; `state` holds the rows' purse, slots,
-        overseas, short and deficit before the lot.
+        overseas, short, deficit and held before the lot.
         """
         look = torch.tensor(game.outlook(), dtype=torch.float32)[torch.as_tensor(lot) + 1]
-        roles = torch.tensor(game.roles[lot], dtype=torch.float32)
+        roles, gives = (torch.tensor(a[lot], dtype=torch.float32) for a in (game.roles, game.gives))
+        state = {"held": np.zeros((len(roles), gives.shape[1])), **state}
         seas = torch.tensor(game.overseas[lot], dtype=torch.float32)
         t = {k: torch.tensor(np.asarray(v, float), dtype=torch.float32)
              for k, v in state.items()}
         c = torch.tensor(np.asarray(bids, float), dtype=torch.float32)
         with torch.no_grad():
             stay = self.net.at(self.net.curve(t["slots"], t["overseas"], t["short"],
-                                              t["deficit"], look), t["purse"])
+                                              t["deficit"], t["held"], look), t["purse"])
             after = self.net.curve(t["slots"] - 1, t["overseas"] - seas,
                                    (t["short"] - 1).clamp(min=0),
-                                   (t["deficit"] - roles).clamp(min=0), look)
+                                   (t["deficit"] - roles).clamp(min=0), t["held"] + gives, look)
             v = stay[:, None] - self.net.at(after, t["purse"][:, None] - c)
         c = np.asarray(bids, float)
         return np.clip(v.numpy().astype(float), c * np.exp(-clip), c * np.exp(clip))
