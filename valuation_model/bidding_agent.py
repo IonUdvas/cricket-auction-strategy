@@ -46,6 +46,7 @@ import torch
 import torch.nn as nn
 
 from valuation_model.needs import wants
+from valuation_model.war_push import war_bids
 
 
 HORIZONS = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0)   # % of purse
@@ -130,6 +131,7 @@ def simulate_rivals(game, paths=200, seed=0):
     shared = rng.standard_normal((L, paths))
     rows = np.arange(paths)
     expected = np.array(mu)
+    wars = np.random.default_rng([seed, 1])         # who speaks first in a war
     for i in range(L):
         for k in s:
             log[k][i] = s[k]
@@ -148,12 +150,15 @@ def simulate_rivals(game, paths=200, seed=0):
         bid = np.exp(location + sigma[i] * rng.standard_normal((paths, K))
                      + tau[i] * shared[i][:, None])
         bid = np.where(able, np.minimum(bid, most), 0.0)
+        war = getattr(game, "war", None)
+        if war:
+            bid, meets = war_bids(bid, game.base[i], most, war["bar"][i], war, wars.gumbel(size=(paths, K)))
         order = np.argsort(-bid, axis=1)
         first = order[:, 0]
         top = bid[rows, first]
         second = bid[rows, order[:, 1]] if K > 1 else np.zeros(paths)
         others = np.where(np.arange(K)[None] == first[:, None], second[:, None], top[:, None])
-        beat[i] = np.maximum(others, game.base[i])
+        beat[i] = np.maximum(meets if war else others, game.base[i])
         sold = top >= game.base[i]
         r, k = rows[sold], first[sold]
         s["purse"][r, k] -= np.maximum(second, game.base[i])[sold]

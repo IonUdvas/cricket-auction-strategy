@@ -149,6 +149,11 @@ def build_criterion(cfg=None):
     if ((cfg.get("data", {}) or {}).get("winner_upper") == "split"):
         open_right = True
 
+    war = (cfg.get("model", {}) or {}).get("war_push")
+    if war is not None:
+        from valuation_model.war_push import WarPushLoss
+        return WarPushLoss(**war, num_nodes=int(train_cfg.get("quadrature_nodes", 20)),
+                           quadrature=train_cfg.get("quadrature", "adaptive"))
     if shared_effect_on(cfg):
         return SharedEffectIntervalLoss(
             open_right=open_right,
@@ -395,7 +400,7 @@ def normalise_prices(frame, scale):
     """
     attrs = dict(frame.attrs)
     out = frame.copy()
-    for c in ("lower", "upper") + MONEY_FEATURE_COLUMNS:
+    for c in ("lower", "upper", "war_base") + MONEY_FEATURE_COLUMNS:
         if c in out.columns:
             out[c] = pd.to_numeric(out[c], errors="coerce") * scale
     out.attrs = attrs
@@ -839,6 +844,9 @@ def run_training_pipeline(
     criterion = build_criterion()
 
     optimizer = build_optimizer(model)
+    learned = [p for p in criterion.parameters() if p.requires_grad]
+    if learned:                                 # the few numbers of the war push: no decay
+        optimizer.add_param_group({"params": learned, "weight_decay": 0.0, "lr": 3e-3})
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1406,6 +1414,9 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
     criterion = build_criterion()
 
     optimizer = build_optimizer(model)
+    learned = [p for p in criterion.parameters() if p.requires_grad]
+    if learned:                                 # the few numbers of the war push: no decay
+        optimizer.add_param_group({"params": learned, "weight_decay": 0.0, "lr": 3e-3})
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -1442,6 +1453,7 @@ def train_from_prepared(prepared, seed=None, scale_features=None):
 
     return {
         "model": model,
+        "war_numbers": criterion.numbers() if hasattr(criterion, "numbers") else None,
         "history": history,
         "encoder_manager": encoder_manager,
         "train_dataset": train_dataset,

@@ -47,6 +47,8 @@ def forward_and_loss(model, batch, criterion):
     )
     if needs_lots:
         kwargs.update(tau=output["tau"], lot_index=lot_index)
+    if hasattr(criterion, "values_behind"):          # bidding wars (valuation_model/war_push.py)
+        kwargs["war"] = batch["war"]
 
     stats = criterion(**kwargs)
     # The role head's L2 joins the optimisation target only; the
