@@ -1,12 +1,140 @@
 # cricket-auction-strategy
 
-A valuation model for IPL auction bidding, trained on ball-by-ball T20 data
-replayed against historical auction trails.
+What will each team pay for each player in an IPL auction? This repository
+trains a valuation model on past auctions and ball-by-ball T20 data. For every
+player and every team it gives a distribution of how high the team would bid,
+and from these the chance that he is sold, the chance of a bidding war, and the
+price.
 
-**This repository contains no data.** Not ignored — absent. Every byte lives in
-a Kaggle Dataset, and no code path resolves a data file against the repo, so a
-file dropped into the working tree is never read even if it is never committed.
-`data_sources.py` is the only module that knows where anything is.
+**This repository contains no data.** Every byte lives in a Kaggle Dataset, and
+no code path resolves a data file against the repo, so a file dropped into the
+working tree is never read even if it is never committed. `data_sources.py` is
+the only module that knows where anything is.
+
+---
+
+## The model
+
+For player *i* and team *j*, in the order in which things happen:
+
+**1. Value.** What he is worth to the team.
+
+```
+log v_ij = m_ij + a_i + e_ij        a_i  ~ N(0, tau_i^2)      what all teams see in him together
+                                    e_ij ~ N(0, sigma_ij^2)   the team's own opinion
+m_ij = mu_ij + b1 * n / (1 + n) + b2 * (overseas places used) / 8
+```
+
+`mu_ij` and `sigma_ij` come from a neural network that sees the player (record,
+form, roles, age, last salary, base price, how he fits the team's home grounds)
+and the team. `tau_i` comes from a second small network that never sees the
+team. `n` is how many players the team is short of in his role; the `b2` term
+counts for overseas players only (`valuation_model/state_formula.py`).
+
+**2. Limit.** Where the team should stop. A reinforcement learning agent
+practises whole auctions with its purse, places and needs, and learns the price
+at which buying a player and passing on him are worth the same
+(`valuation_model/bidding_agent.py`). Real teams follow this plan in part:
+
+```
+log v = log limit + f * log(value the plan needs at that price / that price)
+```
+
+`f` is learned from the bids, one number for mini and one for mega auctions. A
+limit never passes the most the team can pay.
+
+**3. War or base price.** A team fights only if its limit is above an adaptive
+threshold:
+
+```
+base * (1 + p * (1 crore / base)^g * exp(h * (done - 1/2)))
+```
+
+`done` runs from 0 at the first player to 1 at the last, so the threshold
+adapts to the base price and to the stage of the auction. `p`, `g` and `h` are
+learned again before every auction. With two or more teams above it there is a
+war; with one or none he goes at the base price; if no limit reaches the base
+price he is unsold.
+
+**4. Hands.** Teams speak one after the other, and keener teams tend to speak
+sooner. A team raises a hand if its limit is above the price so far.
+
+**5. Push.** In a war every team goes past its limit by `a + c x / (b + x)`,
+where `x` is the number of hands minus one. `c` is one number for mini and one
+for mega auctions. The push acts on how much of its room above the threshold a
+team uses, so a pushed limit never passes what the team can pay
+(`valuation_model/war_push.py`).
+
+**6. Price.** The second-highest pushed limit.
+
+A forecast plays each player's auction many times and reads the chances, the
+price range and each team's distribution off these simulated auctions
+(`valuation_model/war_forecast.py`).
+
+### Training
+
+Everything is learned from the auctions before the one that is forecast, by the
+likelihood of the recorded bids. The real bids of a war already contain the
+push, so it is taken out before a value is read from them. The parts are learned
+in the order in which they happen (`src/auction_model.py`):
+
+1. a first fit of the values
+2. the agent learns its plan by practising auctions with those values, in which
+   rivals fight wars by the same rules
+3. `f`, from the bids as they stand
+4. the final values with `a`, `b` and `c`, and then the threshold
+
+### Extension: mock-auction prices
+
+Before an auction, former players and broadcasters hold mock auctions with the
+real player list. A mock price is used by Bayes' rule on the simulated auctions
+of that player: one that ends at price `p` counts
+
+```
+exp(-(log mock - log p)^2 / (2 s^2))
+```
+
+times, where `s` is how far mock prices missed the real ones in earlier
+auctions. It is optional: a player without a mock price keeps his forecast.
+
+### Results
+
+Six auctions, each forecast from the ones before it:
+
+| | Mini (2023, 24, 26, 27) | base price only | Mega (2022, 25) | base price only |
+|---|---|---|---|---|
+| Spearman correlation with the real prices | 0.691 | 0.680 | 0.864 | 0.755 |
+| Price error, mean \|log(ours / real)\| | 0.670 | 0.679 | 0.511 | 0.802 |
+| Range error (CRPS on log price) | 0.455 | 0.679 | 0.352 | 0.802 |
+| Money, ours / real | 88% | 27% | 90% | 28% |
+
+In mini auctions the typical price and the ranking are level with the base
+price; the gain there is in the range, the money and the wars. All results,
+the learned numbers and the limitations: [docs/RESULTS.md](docs/RESULTS.md).
+
+---
+
+## Reproducing the results
+
+[notebooks/auction_model.ipynb](notebooks/auction_model.ipynb) runs everything
+from the raw data: it builds the table, trains the model for each auction and
+writes every result. On Kaggle, attach the two required datasets below, switch
+the internet on, and choose **Save Version → Save & Run All**.
+
+With the table already built (`src.training.prepare_holdout_data`), one fit is
+
+```
+python -m src.auction_model_run <folder> <auction> <seed> <steps>
+```
+
+and `src/auction_model_report.py` turns the fits into forecasts:
+
+```python
+from src import auction_model_report as report
+fits = report.load_fits(folder)
+players, teams = report.forecast_all(fits, [2026])     # one row per player; one per player and team
+report.team_distributions(teams)                       # a middle and a spread for every team and player
+```
 
 ---
 
@@ -30,6 +158,9 @@ shotquality/    t20_bbb.parquet
 identity/       cricinfo_resolution.csv  hand-verified identity decisions
 auction/        player_archetypes.csv    24 curated tags per player
                 bid_increments.csv       bid step per season and price band
+update_2027/    edition_2027.py          order, purses and date of the 2027 auction,
+                                         with its roles, identities, mock prices
+                                         and the venue feed for every auction
 ```
 
 `bid_increments.csv` is derived from the auction trail by the Kaggle notebook
@@ -39,7 +170,7 @@ engine keeps the old outbid bound and says so.
 The directory names are load-bearing: `data_sources` recognises the mount by
 looking for `shotquality/`, and `cricsheet_sources()` globs `cricsheet/*.zip`.
 
-### Venue-impact feed (optional)
+### Venue-impact feed
 
 `data.venue_impact.enabled: true` adds six player-block columns that answer one
 question: should this team target this player, given the grounds it plays at?
@@ -94,8 +225,7 @@ player whose record is split over two CAPE spellings.
 | `training.team_shrink` | 0 or more | How hard a team's name is held back. 0 is the old free embedding, which starts at random (`valuation_model/team_shrink.py`) |
 | `training.column_lasso` | 0 or more | Lets the network drop a column. Without it, a column with nothing to say keeps the random weights it started with (`valuation_model/column_lasso.py`) |
 
-Up to December 2026 the network was trained with `raw`, `static` and
-`team_shrink: 0`. The defaults are now `shrunk`, `as_of` and 10.
+The model uses `shrunk`, `as_of`, a `team_shrink` of 10 and no column lasso.
 
 Players are matched to their ball-by-ball record by `player_features/identity.py`.
 It needs `player_crosswalk.parquet` in the ball-by-ball folder (written by
@@ -122,36 +252,17 @@ wins over the stored copy. Keep it in a separate dataset from the sources.
 
 ---
 
-## Running on Kaggle
-
-Attach the two required datasets, then:
+## Using the data code directly
 
 ```python
-!git clone -q https://github.com/IonUdvas/cricket-auction-strategy.git
-%cd cricket-auction-strategy
-
 from kaggle_session import prepare
 paths = prepare()          # describes the mounts, builds bbb + shot quality
 ```
 
-`prepare()` is idempotent — re-running the cell skips any stage whose output
-already exists.
-
-```python
-import pandas as pd
-from src.training import run_training_pipeline_with_holdout
-
-out = run_training_pipeline_with_holdout(
-    train_years=[2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025],
-    val_years=[2026],
-    player_role_df=pd.read_csv(paths["archetypes"]),
-)
-```
-
-No paths are passed. Every default resolves through `data_sources`.
-
-When something is missing, the error names the dataset to attach rather than
-the path it wanted. `python -m data_sources` prints the whole picture.
+`prepare()` can be run again: it skips any stage whose output already exists.
+No paths are passed; every default resolves through `data_sources`. When
+something is missing, the error names the dataset to attach rather than the
+path it wanted. `python -m data_sources` prints the whole picture.
 
 ### Running off Kaggle
 
@@ -170,199 +281,30 @@ CRICKET_DATA_DIR=/local/kaggle-mirror python -m pipelines.build_bbb
 ```
 data_sources.py       the only module that resolves a data path
 kaggle_session.py     one-call session bootstrap
-configs/default.yaml  hyperparameters (code, not data — it stays in the repo)
+configs/default.yaml  hyperparameters (code, not data, so it stays in the repo)
+notebooks/            the notebook that reproduces the results
 pipelines/            code that BUILDS data. Holds no data.
   build_bbb.py                  Cricsheet json -> the five parquet tables
   build_shot_attributes.py      shot-quality feeds -> ball_attributes.parquet
   identity/                     tools for curating cricinfo_resolution.csv
 input_creation_2/     replay engine, player features, identity resolution
-valuation_model/      the model, losses, scaling, training loop, lookahead,
-                      war-price model, target board
-src/                  training entry points, checks, multi-seed experiments
+src/                  training entry points
+  auction_model.py              trains the model for one held-out auction
+  auction_model_run.py          one fit per auction and seed, side by side
+  auction_model_report.py       forecasts, measures and team distributions
+valuation_model/      the parts of the model
+  models.py                     the value network
+  state_formula.py              needs and overseas places
+  bidding_agent.py              the RL agent that sets the limits
+  war_push.py                   threshold, hands and push, and the training loss
+  war_forecast.py               simulated auctions, mock prices, distributions
+explainability/       what the value network has learned
 tests/                pytest suite + standalone audit scripts
 ```
 
-`pipelines/` was called `data/`. It was renamed because a directory called
-`data` is where data ends up, whatever the intent.
-
----
-
-## The valuation model: shared and team noise
-
-For lot *i* (one player in one auction) and eligible team *j*:
-
-```
-log v_ij = m_ij + a_i + e_ij      a_i  ~ N(0, tau_i^2)     shared by the lot
-                                  e_ij ~ N(0, sigma_ij^2)  the team's own
-m_ij = mu_ij + log phi_ij
-```
-
-`tau_i` is player-level uncertainty (the whole market misjudging a player),
-`sigma_ij` team-level disagreement once that level is known. Each team's
-marginal value is LogNormal(m, tau^2 + sigma^2); two teams on one lot are
-correlated with rho = tau^2 / (tau^2 + sigma^2).
-
-Switched on by `model.shared_effect: true` (off by default). Then:
-
-* `ValuationModel` grows a `tau` head on the player block, role tags and
-  auction state only (never the bidding team), bounded in `[0, tau_max]` and
-  averaged over each lot's rows; outputs gain `tau` and `sigma_total`.
-* The loss is `SharedEffectIntervalLoss`: the lot likelihood with `a_i`
-  integrated out numerically (Gauss-Legendre on each lot's posterior bracket;
-  see its docstring for why plain and mode-centred Gauss-Hermite are not
-  enough). With `tau = 0` it equals `IntervalCensoredLoss` exactly, value and
-  gradient, so `shared_effect: false` is a nested ablation.
-* Batches hold whole lots (`valuation_model/batching.py`, `LotBatchSampler`;
-  `training.lot_batching: auto`).
-* `evaluate_predictions` adds `predicted_tau`, `predicted_sigma_total` and
-  `predicted_rho`; the mean and the 3-sigma band use the total spread.
-  `predicted_sigma` stays the team-level spread.
-* `valuation_model/simulation.py` simulates the auction price with one shared
-  draw per lot; `src.experiments.noise_decomposition` and `lot_nll` report the
-  split and the joint held-out likelihood.
-
----
-
-## Alternate method: a value network and an RL bidding agent
-
-The default model learns one number per team, how far it would go for a player.
-The alternate method splits it in two:
-
-* a **value network**, which no longer sees the team's purse: what the player
-  is worth to the team in this situation;
-* a **bidding agent** (`valuation_model/bidding_agent.py`), which learns by
-  reinforcement to collect the most value plus money left, less a penalty per
-  role left empty. The penalty is what a sold player costs on average (about
-  2.8% of the purse): the base price of whoever fills the place, plus what is
-  lost by not having the usual player. A role's places are what most teams
-  ended earlier auctions with. The agent's limit is the price at which buying
-  and passing are worth the same. It practises in simulated auctions where what
-  a player is worth follows the squad held at that moment: the network's needs
-  adjustment is recomputed at every lot, for the team and its rivals
-  (`valuation_model/needs.py`).
-
-`src/rl_double_training.train_rl_double` trains them in turns: fit the values
-to the recorded bids, learn the best policy for those values, read the value
-behind each bid off that policy, refit the values. `follow` is how closely real
-teams keep to the policy, with one share for mega and one for mini auctions
-(`fit_follow`, from the held-out bid losses of `follow_losses`).
-
-To forecast, values become limits, the lot goes for the second-highest limit
-(`valuation_model/ceilings.py`), and the same war model as the default
-(`valuation_model/player_war.py`) turns that into a price:
-
-```python
-from src.alternate_model import price_auction
-prices = price_auction(prep, 2026)          # prep from prepare_holdout_data
-```
-
-`price_auction(..., mocks="mock_prices.csv", weight=0.73)` also moves each price
-part of the way to his price in mock auctions (`valuation_model/mock_prices.py`).
-It is optional: a player without a mock price keeps his price exactly.
-
-The weight is learned from earlier auctions (`fit_weight`); 0.73 is what 2023
-to 2026 give. Each forecast averages three training runs.
-
-Settings are the `rl_double` block of the config. Nothing uses this method
-unless it is called. Results: `docs/RESULTS.md`.
-
----
-
-## Single-team lookahead: saving money for the roles still needed
-
-The valuation model says what a player is worth to a team; the lookahead says
-what the team should pay once it keeps money back for the roles it still has
-to fill. It matters most in a mini auction, where slots are few, purses small
-and a role's supply can run out. It is not part of training yet: it reads a
-trained run's predictions.
-
-For one team before lot *i* (the market is the environment; rivals do not
-react), the continuation value over the players still to come is a linear
-programme:
-
-```
-V(B, d, n, o, q) = max  sum_j x_j (v_j - alpha p_j) - sum_m lambda_m u_m - lambda_q s
-    s.t.  u_m + sum_j r_jm x_j >= d_m     role deficits          (rho_m)
-          s + sum_j x_j        >= q       minimum squad          (rho_q)
-          sum_j p_j x_j        <= B       purse                  (pi)
-          sum_j x_j <= n,  sum_j os_j x_j <= o,  0 <= x_j <= 1
-```
-
-`v_j` is the team's intrinsic value (`predicted_mu` with the total spread),
-`p_j` the price it would pay to beat every other eligible team (simulated with
-the shared lot effect), `lambda_m` the penalty for ending one player short in
-role *m*. The ceiling for lot *i* is the price at which buying him and passing
-leave the team equally well off; to first order
-`c_i = (v_i + Delta_i) / (alpha + pi)`, where `pi` is the price of the team's
-money and `Delta_i` the need relief. So a big purse with many open needs and a
-thin pool bids below a smaller purse whose squad is set.
-
-```python
-from valuation_model.lookahead_replay import lookahead_for_result, calibrate
-rows, table = lookahead_for_result(result, config)   # result: a holdout run
-```
-
-`table` compares, per edition, the price and buyer metrics of the lookahead
-ceilings against `exp(mu_effective)` and `exp(mu)` under the same market rule.
-`calibrate(frame, tag_table)` grid-searches the penalty scale and `alpha` on
-one edition (use the one before the edition you report). Settings live in the
-`lookahead` block of `configs/default.yaml`. The driver never reads a later
-lot's outcome, effective valuation or team state (`tests/test_lookahead.py`
-checks this).
-
-### Bidding wars, the war chest and the target board
-
-Prices for squad fillers are bimodal. In the six mini auctions 2019–2026, two
-thirds of the uncapped Indians sold went at base to one bidder, but 19% went
-for 5× base or more and 11% for 10× or more. Planning every future lot at its
-median price therefore budgets base for exactly the players a war is fought
-over. Three pieces deal with it:
-
-- **War-price model** (`valuation_model/war_model.py`). Price = base with
-  probability 1 − p, else base · exp(N(m, s²)). p is a ridge logistic and
-  (m, s) a ridge regression, on features known before the lot: base, the
-  edition's lowest-base Indian flag, overseas, progress, eligible
-  teams, teams short of one of his roles, role scarcity, and how deep the
-  second-richest interested purse goes. When the lookahead plans for a team,
-  demand and purse come from its rivals only. `fit_war_model(frames,
-  tag_table)` fits it on past replays; `backtest(table, year)` scores one
-  edition from a fit on the earlier ones. The inputs are the same for every
-  edition; nothing tells the model a mega auction from a mini one.
-- **Player war model** (`valuation_model/player_war.py`). The same two
-  regressions with three more groups of inputs: how often the auction's
-  earlier sales went above base, the player's record (career rates, age,
-  last price, roles, venue fit) and what the valuation network
-  says about the lot (its top two team values, spread, and the chance and
-  size of a war in its simulated auction). The chance of a war also learns
-  from unsold lots. The player and network groups carry their own
-  penalty, chosen by leaving out one training edition at a time. The
-  network's values on the training editions must come from fits that held
-  those editions out (`src/held_out.py`).
-- **War chest.** With `war_model` set, a later player who fills one of the
-  team's open roles is planned at the `war_quantile` (0.8) of that mixture
-  and everyone else at the median, so the plan keeps money back for the
-  wars it may have to win. `bench_factor` marks down players who fill no
-  open role, and `role_tiers` gives a team's must-fill roles
-  `must_penalty` (set it on the scale of a war price, or the plan gives the
-  role up instead of saving for it) and its ignored roles nothing.
-- **Target board** (`valuation_model/target_board.py`). For one team just
-  before one lot: its needs, the war chest and free money, and every player
-  still to come with his chance of a contested sale and of a war, the median
-  and war prices, his tier (primary, backup, reserve, ignore) and his ceiling
-  if he came up next. Re-run it after each lot.
-
-```python
-from valuation_model.war_model import fit_war_model
-from valuation_model.target_board import target_board
-model = fit_war_model(past_frames, tag_table)        # {year: replay frame}
-board = target_board(frame, tag_table, "CSK", at_order=1, war_model=model,
-                     tiers={"must": ["wrist_spin", "wicketkeeper"]})
-```
-
-`lookahead_for_result` fits the war model on the run's training editions when
-`lookahead.war_model` is `fit` (the default). The player-quality features
-(`q1`, `q2`, from `predicted_mu`) are off by default: they need predictions
-from a model that did not train on the editions being fitted.
+A planning tool for a single team, which says what to pay once money is kept
+back for the roles still open, is described in
+[docs/LOOKAHEAD.md](docs/LOOKAHEAD.md).
 
 ---
 
