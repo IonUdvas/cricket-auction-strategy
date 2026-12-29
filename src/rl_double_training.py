@@ -58,6 +58,7 @@ from valuation_model.lookahead_replay import EditionArrays
 from valuation_model.losses import SharedEffectIntervalLoss
 from valuation_model.needs import HELD, KINDS, NeedsEffect
 from valuation_model.war_model import edition_tags
+from valuation_model.war_push import bar_of, share_done
 
 
 AGENT_DEFAULTS = {
@@ -233,6 +234,9 @@ def value_frame(result, which):
     rows = data.training_df
     frame = frame.assign(**{c: rows[c].to_numpy(float) for c in KINDS.values()})
     years = rows["auction_year"].to_numpy()
+    if getattr(model.auction, "formula", False):
+        from valuation_model.state_formula import FormulaEffect
+        return frame, lambda y: FormulaEffect(model, data.scalers, rows[years == y])
     return frame, lambda y: NeedsEffect(model, data.scalers, rows[years == y])
 
 
@@ -265,6 +269,8 @@ class Edition:
         self.game = Game(arr.base / self.unit, arr.roles, arr.overseas, mu, arr.sigma,
                          arr.tau, mu, arr.sigma, arr.tau, start, arr.reserve / self.unit,
                          effect, effect)
+        war = settings.get("war")               # bidding wars in the practice auctions (war_push.py)
+        self.game.war = {**war, "c": war["c"][auction_kind(year)], "bar": bar_of(arr.base, share_done(frame.iloc[index].drop_duplicates("auction_order").sort_values("auction_order")), war["bar"])} if war else None
         self.market = simulate_rivals(self.game, int(settings["paths"]), seed)
         lot = {o: i for i, o in enumerate(arr.order)}
         team = {t: k for k, t in enumerate(arr.teams)}

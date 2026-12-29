@@ -1,0 +1,207 @@
+"""
+Forecasts of held-out auctions against what really happened, from the fits of
+src/auction_model_run.py. A forecast is a pair (players, teams): one row per player
+with chances and prices (lakh), and one per player and team with that team's
+chance to raise a hand and to buy.
+"""
+from __future__ import annotations
+
+import pickle
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from valuation_model.war_forecast import SIGMA, TAU, distributions, forecast, mock_miss, pool, table
+from valuation_model.war_push import push_size
+
+MEGA = (2018, 2022, 2025)
+KEY = ["auction_year", "auction_order"]
+
+
+def load_fits(folder):
+    """{(auction, seed): result of auction_model.train}."""
+    fits = (pickle.loads(p.read_bytes()) for p in sorted((Path(folder) / "fits").glob("*.pkl")))
+    return {f["job"]: f for f in fits}
+
+
+def real_of(teams):
+    """What happened to each player: name, base, paid (nan when unsold), how many teams raised a hand, share of the auction over."""
+    g = teams.sort_values(KEY).groupby(KEY)
+    r = g.agg(player=("playerName", "first"), base=("basePrice", "first"), paid=("auctionPrice", "max"),
+              real_hands=("hands", "max"), done=("done", "first")).reset_index()
+    r["paid"] = r["paid"].astype(float)
+    bid = teams["observation_type"].isin(["interval", "right"])
+    r["real_hands"] = bid.groupby([teams[k] for k in KEY]).sum().reindex(pd.MultiIndex.from_frame(r[KEY])).to_numpy()
+    return r
+
+
+def forecast_all(fits, years, mocks=None, draws=1000):
+    """
+    (players, teams) of every auction in `years`, the training runs (seeds) put
+    together with the same weight. mocks: {(year, lot): mock price in lakh};
+    how far to trust them is learned from the auctions before.
+    """
+    players, teams, seen = [], [], []
+    for year in years:
+        runs = [f for (y, _), f in sorted(fits.items()) if y == year]
+        if not runs:
+            raise KeyError(f"no fit for {year}")
+        miss = None
+        if mocks and seen:
+            past = pd.concat(seen)
+            miss = mock_miss([mocks.get(k, np.nan) for k in zip(past["auction_year"], past["auction_order"])], past["paid"].fillna(past["base"]))
+        t, samples = pool([forecast(f["teams"], f["numbers"], MEGA, draws, seed=n, mocks=mocks, miss=miss) for n, f in enumerate(runs)])
+        real = real_of(runs[0]["teams"])
+        p = real.merge(table(samples).drop(columns="base"), on=KEY, how="left", validate="1:1")
+        nobody = p["chance_sold"].isna()                       # no team could bid
+        p["chance_sold"], p["chance_war"] = p["chance_sold"].fillna(0.0), p["chance_war"].fillna(0.0)
+        for c in ("typical", "expected", "low", "high"):
+            p[c] = p[c].where(~nobody, p["base"])
+        p["chance_ten_crore"] = p["chance_ten_crore"].fillna(0.0)
+        p["range_error"] = [range_error(samples[k][1], np.log(x / b)) if k in samples and np.isfinite(x) else np.nan
+                            for k, x, b in zip(zip(p["auction_year"], p["auction_order"]), p["paid"], p["base"])]
+        p["mock_miss"] = miss if mocks else np.nan
+        players.append(p); teams.append(t); seen.append(real)
+    return pd.concat(players, ignore_index=True), pd.concat(teams, ignore_index=True)
+
+
+def range_error(log_price, real):
+    """CRPS: how far the whole range of simulated prices is from the real one."""
+    p = np.sort(log_price[~np.isnan(log_price)])
+    if not len(p):
+        return abs(real)
+    n = len(p)
+    return np.abs(p - real).mean() - ((2 * np.arange(1, n + 1) - 1 - n) * p).sum() / n ** 2
+
+
+def pairs_right(yes, score):
+    """One of each kind: how often the 'yes' has the higher score. 0.5 is guessing."""
+    yes, score = np.asarray(yes, bool), np.asarray(score, float)
+    a, b = score[yes], score[~yes]
+    return np.nan if not len(a) or not len(b) else ((a[:, None] > b).mean() + (a[:, None] == b).mean() / 2)
+
+
+def by_auction(p, measure):
+    return float(np.nanmean([measure(g) for _, g in p.groupby("auction_year")]))
+
+
+def base_and_war(p):
+    """Sold players: who goes at base and who has a war."""
+    s = p[p["paid"].notna() & p["chance_war"].notna()]
+    war, chance = (s["paid"] > s["base"] * 1.0001).to_numpy(), s["chance_war"].to_numpy(float)
+    called = chance >= 0.5
+    c = np.clip(chance, 0.01, 0.99)
+    return {"players": len(s), "base-price players kept at base": (~called[~war]).mean(), "wars found": called[war].mean(),
+            "called right": (called == war).mean(), "wars expected": chance.sum(), "wars, real": war.sum(),
+            "war above base, pairs right": by_auction(s, lambda g: pairs_right(g["paid"] > g["base"] * 1.0001, g["chance_war"])),
+            "log loss": -np.log(np.where(war, c, 1 - c)).mean()}
+
+
+def sold_or_not(p):
+    sold, chance = p["paid"].notna().to_numpy(), p["chance_sold"].to_numpy(float)
+    c = np.clip(chance, 0.01, 0.99)
+    return {"players": len(p), "unsold players called unsold": (chance[~sold] < 0.5).mean(), "sold players called sold": (chance[sold] >= 0.5).mean(),
+            "sold expected": chance.sum(), "sold, real": sold.sum(), "sold above unsold, pairs right": by_auction(p, lambda g: pairs_right(g["paid"].notna(), g["chance_sold"])),
+            "log loss": -np.log(np.where(sold, c, 1 - c)).mean()}
+
+
+def prices(p):
+    s = p[p["paid"].notna()]
+    war = s["paid"] > s["base"] * 1.0001
+    off = np.abs(np.log(s["typical"] / s["paid"]))
+    in_war = np.abs(np.log(s["price_in_a_war"] / s["paid"]))[war] if "price_in_a_war" in s else pd.Series(dtype=float)
+    return {"Spearman": by_auction(s, lambda g: g["expected"].corr(g["paid"], method="spearman")), "money, ours / real": s["expected"].sum() / s["paid"].sum(),
+            "10 crore sales expected": s["chance_ten_crore"].sum(), "10 crore sales, real": (s["paid"] >= 999.99).sum(), "price error": off.mean(),
+            "price error, base-price players": off[~war].mean(), "price error in a war": in_war.mean(), "range error": s["range_error"].mean()}
+
+
+def teams_right(p, t):
+    """Who raises a hand and who buys."""
+    t = t.assign(bid=t["observation_type"].isin(["interval", "right"]), bought=t["winner"].astype(bool))
+    t = t.merge(p[[*KEY, "paid", "chance_sold"]], on=KEY)
+    g = t.groupby(KEY)
+    t["place"], t["place_buys"], t["n"] = g["chance_hand"].rank(ascending=False, method="first"), g["chance_buys"].rank(ascending=False, method="first"), g["team"].transform("size")
+    b, w = t[t["bid"]], t[t["bought"]]
+    pairs = [pairs_right(x["bid"], x["chance_hand"]) for _, x in t.groupby(KEY)]
+    each = t[t["paid"].notna()].groupby(KEY).agg(ours=("chance_hand", "sum"), real=("bid", "sum"), sold=("chance_sold", "first"))
+    low = t["chance_hand"] < 0.05
+    return {"real bidders in our top 3": (b["place"] <= 3).mean(), "... by guessing": np.minimum(3 / b["n"], 1).mean(), "buyer in our top 3": (w["place_buys"] <= 3).mean(),
+            "... by guessing ": np.minimum(3 / w["n"], 1).mean(), "bidder above non-bidder, pairs right": np.nanmean(pairs),
+            "teams we give under 5%: how many bid": t.loc[low, "bid"].mean(), "hands per sold player, ours": each["ours"].sum() / each["sold"].sum(), "hands per sold player, real": each["real"].mean()}
+
+
+def split(p):
+    mega = p["auction_year"].isin(MEGA)
+    return {"mini auctions": p[~mega], "mega auctions": p[mega]}
+
+
+def compare(versions, measure, teams=False):
+    """One column per version, mini and mega apart. versions: {name: (players, teams)}."""
+    out = {}
+    for name, (p, t) in versions.items():
+        for kind, part in split(p).items():
+            if len(part):
+                out[kind, name] = measure(part, t[t["auction_year"].isin(part["auction_year"].unique())]) if teams else measure(part)
+    d = pd.DataFrame(out)
+    return d.reindex(columns=[c for k in ("mini auctions", "mega auctions") for c in d.columns if c[0] == k])
+
+
+def at_base(p):
+    """The simplest forecast there is, to compare with: every player goes at his base price."""
+    base, paid = p["base"].astype(float), p["paid"].astype(float)
+    return p.assign(typical=base, expected=base, chance_ten_crore=(base >= 999.99).astype(float), price_in_a_war=base, range_error=np.abs(np.log(paid / base)))
+
+
+def learned(fits):
+    """The numbers learned for every auction, averaged over the training runs."""
+    rows = []
+    for (year, _), f in fits.items():
+        n = f["numbers"]
+        kind = "mega" if year in MEGA else "mini"
+        size = lambda k: push_size(k - 1.0, n["a"], n["b"], n["c"][kind])
+        extra = lambda base, done=0.5: n["bar"]["p"] * (100 / base) ** n["bar"]["g"] * np.exp(n["bar"]["h"] * (done - 0.5))
+        rows.append({"auction": year, "a": n["a"], "b": n["b"], "c mini": n["c"]["mini"], "c mega": n["c"]["mega"],
+                     "push at 2 hands": size(2), "at 3": size(3), "at 5": size(5), "extra for a war, base 20 lakh": extra(20), "50 lakh": extra(50), "1 crore": extra(100), "2 crore": extra(200),
+                     "1 crore, first player": extra(100, 0.0), "1 crore, last player": extra(100, 1.0), "keen": n["keen"], "plan share, mini": n["f"]["mini"], "plan share, mega": n["f"]["mega"],
+                     **{f"need: {k[5:]}": v for k, v in f["needs"].items()}, "bid loss, new auction": f["history"]["bid loss, new auction"].iloc[-1]})
+    return pd.DataFrame(rows).groupby("auction").mean()
+
+
+def venue(fits):
+    """What the home-ground numbers do, first training run of every auction."""
+    rows = {y: f["venue"] for (y, s), f in fits.items() if s == 0 and f["venue"]}
+    return pd.DataFrame(rows).T.sort_index()
+
+
+def situations(p, t):
+    """Share of teams that raise a hand in each situation, ours and real."""
+    t = t.assign(bid=t["observation_type"].isin(["interval", "right"]))
+    over, held = t["isPlayerOverseas"].astype(float) > 0, pd.cut(t["overseas_bought"].astype(float), [-1, 4, 6, 8], labels=["0 to 4", "5 or 6", "7 or 8"])
+    per = t["remaining_purse"].astype(float) / t["remaining_slots"].astype(float).clip(lower=1)
+    cut = lambda x, edges, names: pd.cut(x.astype(float), edges, labels=names)
+    groups = {"players short in his role": cut(t["focus_team_needed_max"], [-1, 0, 1, 2, 99], ["0", "1", "2", "3 or more"]),
+              "overseas held, overseas player": held.where(over), "overseas held, Indian player": held.where(~over),
+              "places left": cut(t["remaining_slots"], [-1, 1, 4, 8, 99], ["1", "2 to 4", "5 to 8", "9 or more"]),
+              "money per place left": cut(per, [-1, 100, 200, 400, 1e9], ["under 1 crore", "1 to 2 crore", "2 to 4 crore", "over 4 crore"]),
+              "part of the auction": cut(t["done"], [-0.1, 0.25, 0.5, 0.75, 1], ["first quarter", "second", "third", "last quarter"])}
+    kind = np.where(t["auction_year"].isin(MEGA), "mega", "mini")
+    out = {k: t.assign(group=g, kind=kind).dropna(subset=["group"]).groupby(["kind", "group"], observed=True).agg(ours=("chance_hand", "mean"), real=("bid", "mean"), cases=("bid", "size")).unstack("kind")
+           for k, g in groups.items()}
+    return pd.concat(out, names=["what", "group"]).swaplevel(axis=1).sort_index(axis=1, level=0, sort_remaining=False)
+
+
+def team_distributions(t):
+    """
+    Every team's distribution for every player, as normals on log price: a middle
+    in lakh and a spread (0.7 means that one spread up doubles the price).
+    """
+    d = distributions(t)
+    out = t[["auction_year", "auction_order", "playerName", "team", "basePrice"]].copy()
+    out.columns = ["auction", "place in the auction", "player", "team", "base price"]
+    out["most it can pay"] = t["price_7"].round()
+    for k in ("value", "limit", "final"):
+        out[f"{k}: middle"], out[f"{k}: spread"] = np.exp(d[f"{k}_middle"]).round(1), d[f"{k}_spread"].round(3)
+    out["spread shared by all teams"], out["spread of its own"] = t[TAU].round(3), t[SIGMA].round(3)
+    out["chance it bids at all"], out["final: largest gap to the normal"] = t["wants_him"].round(4), d["final_gap"].round(3)
+    return out.sort_values(["auction", "place in the auction", "team"])

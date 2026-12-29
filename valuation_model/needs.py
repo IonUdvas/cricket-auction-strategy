@@ -40,6 +40,14 @@ def wants(slots, held):
     return (np.asarray(slots)[..., None] > 0) & (held[..., :NUM_ROLES] < TARGETS)
 
 
+def _own_roles(lots):
+    """(L, R) the roles of each lot's player, and (L, H) what buying him adds to a squad."""
+    roles = lots[[f"role12_{r}" for r in ROLES]].to_numpy(float)
+    own = np.where(roles.any(axis=1)[:, None], roles, [float(r == "untagged") for r in ROLES]) > 0
+    kinds = lots["role"].astype(str).str.upper().to_numpy()
+    return own, np.concatenate([own.astype(float), kinds[:, None] == list(KINDS)], axis=1)
+
+
 class NeedsEffect:
     """log phi of one edition's lots for any squads. `rows`: the edition's
     rows of the dataset's training frame."""
@@ -58,10 +66,7 @@ class NeedsEffect:
 
         lots = rows.sort_values("auction_order").drop_duplicates("auction_order")
         self.roles = lots[[f"role12_{r}" for r in ROLES]].to_numpy(float)
-        self.own = np.where(self.roles.any(axis=1)[:, None], self.roles,
-                            [float(r == "untagged") for r in ROLES]) > 0
-        kinds = lots["role"].astype(str).str.upper().to_numpy()
-        self.gives = np.concatenate([self.own.astype(float), kinds[:, None] == list(KINDS)], axis=1)
+        self.own, self.gives = _own_roles(lots)
         self.supply = np.maximum(lots[[f"{r}_remaining" for r in ROLES]].to_numpy(float), 1.0)
         self.squad = (rows["players_bought"] + rows["remaining_slots"]).astype(float).unique()
         if len(self.squad) != 1:

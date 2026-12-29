@@ -6,6 +6,7 @@ from torch.utils.data import Dataset
 
 from input_creation_2.archetypes import ARCHETYPES
 from valuation_model.batching import lot_ids
+from valuation_model.war_push import COLUMNS as WAR_COLUMNS
 
 
 def cap_weight_ratio(weights, max_ratio):
@@ -423,6 +424,9 @@ class IPLAuctionDataset(Dataset):
                 f"silently filled with 0. First offenders:\n{offenders}"
             )
 
+        # What valuation_model/war_push.py reads of a row; zeros when the frame has none of it.
+        get = lambda c: self.training_df[c].to_numpy(float) if c in self.training_df else np.zeros(len(lower))
+        self.war = torch.tensor(np.stack([get(c) for c in WAR_COLUMNS], axis=1), dtype=torch.float32)
         self.lower_bid = torch.tensor(lower, dtype=torch.float32)
         self.upper_bid = torch.tensor(upper, dtype=torch.float32)
 
@@ -507,6 +511,9 @@ class IPLAuctionDataset(Dataset):
             ####################################################
             # Targets
             ####################################################
+
+            "war":
+                self.war[idx],
 
             "lower_bid":
                 self.lower_bid[idx],
