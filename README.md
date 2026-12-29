@@ -43,11 +43,13 @@ auction at that moment (`valuation_model/scarcity.py`):
 | scarcity | teams that need his role / players as good as him still to come |
 | stage | players still to come |
 
+A role is short when the team holds fewer players of it than a fixed target squad
+(`ARCHETYPE_TARGETS` in `input_creation_2/archetypes.py`).
+
 In the scarcity index a player still to come counts `min(1, his value / the value
 of the player called)`. The value is the network's own, before needs, and for an
 auction it trains on it comes from a network that did not see that auction. The
-full 90 inputs that the indices replace are still built and can be used by leaving
-`data.scarcity_index` off.
+indices are switched on with `data.scarcity_index: true`, as the notebook does.
 
 **2. Limit.** Where the team should stop. A reinforcement learning agent
 practises whole auctions with its purse, places and needs, and learns the price
@@ -118,18 +120,34 @@ auctions. It is optional: a player without a mock price keeps his forecast.
 
 ### Results
 
-Six auctions, each forecast from the ones before it:
+Each auction is forecast by models trained on all the auctions before it, five
+training runs together. Nothing is held back from the training.
 
-| | Mini (2023, 24, 26, 27) | base price only | Mega (2022, 25) | base price only |
+| | | 2025 | 2026 | 2027 |
 |---|---|---|---|---|
-| Spearman correlation with the real prices | 0.691 | 0.680 | 0.864 | 0.755 |
-| Price error, mean \|log(ours / real)\| | 0.670 | 0.679 | 0.511 | 0.802 |
-| Range error (CRPS on log price) | 0.455 | 0.679 | 0.352 | 0.802 |
-| Money, ours / real | 88% | 27% | 90% | 28% |
+| Price error, mean \|log(forecast / real)\| | Our model | 0.442 | 0.640 | 0.634 |
+|  | Price-only network | 0.599 | 0.684 | 0.747 |
+|  | Base price only | 0.779 | 0.615 | 0.742 |
+|  | Mocks, followed blindly |  | 0.586 | 0.842 |
+| Range error (CRPS on log price) | Our model | 0.319 | 0.422 | 0.463 |
+|  | Price-only network | 0.414 | 0.487 | 0.543 |
+|  | Base price only | 0.779 | 0.615 | 0.742 |
+|  | Mocks, followed blindly |  | 0.586 | 0.842 |
+| Spearman correlation with the real prices | Our model | 0.881 | 0.701 | 0.714 |
+|  | Price-only network | 0.825 | 0.577 | 0.712 |
+|  | Base price only | 0.777 | 0.642 | 0.661 |
+|  | Mocks, followed blindly |  | 0.696 | 0.567 |
+| Money, forecast / real | Our model | 101% | 99% | 96% |
+|  | Price-only network | 144% | 122% | 92% |
+|  | Base price only | 28% | 32% | 24% |
+|  | Mocks, followed blindly |  | 98% | 91% |
 
-In mini auctions the typical price and the ranking are level with the base
-price; the gain there is in the range, the money and the wars. All results,
-the learned numbers and the limitations: [docs/RESULTS.md](docs/RESULTS.md).
+The price-only network is a standard regression from the player's own facts and
+previous prices. The mocks are the published mock auctions taken as the
+forecast; the press lists for 2025 are not complete enough to compare. Where
+the model is right and wrong, what drives a value, which teams it finds alike,
+the appendix with 2022 to 2024 and the limitations:
+[docs/RESULTS.md](docs/RESULTS.md).
 
 ---
 
