@@ -369,7 +369,6 @@ class ValuationModel(nn.Module):
         role_head=False,
         num_role_tags=12,
         role_l2=1e-3,
-        state_formula=None,
     ):
         super().__init__()
         self.intrinsic = IntrinsicValuationNetwork(
@@ -402,10 +401,6 @@ class ValuationModel(nn.Module):
         # model's (old checkpoints still load), and the loss reduces
         # to the independent-rows likelihood.
         ############################################################
-
-        if state_formula:                       # needs and state as a short formula, not a network
-            from valuation_model.state_formula import StateFormula
-            self.auction = StateFormula(team_state_dim)
 
         self.shared_effect = bool(shared_effect) and float(tau_max) > 0.0
         self.tau_max = float(tau_max) if self.shared_effect else 0.0
@@ -462,7 +457,6 @@ class ValuationModel(nn.Module):
             role_head=model_cfg.get("role_head", False),
             num_role_tags=model_cfg.get("num_role_tags", 12),
             role_l2=model_cfg.get("role_l2", 1e-3),
-            state_formula=model_cfg.get("state_formula"),
         )
 
     # forward_and_loss and predict pass role_tags and delta_rl only to a

@@ -7,6 +7,8 @@ Values, needs, bidding rule and war push learned from the same bids.
                  keener teams speak, from the earlier auctions
   2  plan        the bidding agent learns its best plan by playing auctions with those
                  values, in which rivals fight wars by the same rule
+                 (with data.scarcity_index: from here on a player still to come
+                 counts in the scarcity index by his value, `own_value`)
   3  plan share  the share f of the plan that real teams follow, learned with the
                  values from the bids as they stand, before any war rule
   4  wars        with that f, fit the values again, now with the bar and the push
@@ -15,9 +17,8 @@ Values, needs, bidding rule and war push learned from the same bids.
 
 f has a step of its own because the bar can do its work: a team that stays out
 at the base price may be saving its money (the plan) or may only not want a
-fight (the bar). Learned together, the bar takes nearly all of it and f falls
-from about 0.3 to under 0.1 in mini auctions. So the parts are learned in the
-order in which they happen: value, limit, war.
+fight (the bar). Learned together, the bar takes over most of what f does. So the
+parts are learned in the order in which they happen: value, limit, war.
 
 One loss throughout: how likely the recorded bids are. What differs from
 src/rl_double_training.py: that one leaves the war in the bids it trains on,
@@ -41,16 +42,19 @@ from valuation_model.bidding_agent import Agent
 from valuation_model.lookahead import role_penalty_vector
 from valuation_model.lookahead_backtest import eligible_rows
 from valuation_model.lookahead_replay import EditionArrays
+from valuation_model.scarcity import AUCTION, LEFT, TEAM, with_scarcity
 from valuation_model.war_model import edition_tags
 from valuation_model.war_forecast import PRICE, WORTH, learn_bar, match_hands
 from valuation_model.war_push import COLUMNS, KINDS, POINTS, START, WarPushLoss, label_rows
 
 RULE = [f"rule_{j}" for j in range(POINTS)]
+GROUPS = 3                       # parts of the earlier auctions, for the value a player had without his own auction
 NO_PUSH = {"a": 0.0, "b": 1.0, "c": {"mini": 0.0, "mega": 0.0}}
+INDICES = (*TEAM, *AUCTION)
 VENUE = ["venue_bat_impact_home", "venue_bat_fit_home", "venue_bowl_impact_home", "venue_bowl_fit_home"]
 
 
-def labelled(frame, silent, terms):
+def labelled(frame, silent):
     """The rows a fit uses, with what each bid says about a limit."""
     out = relabel_silent_teams(frame, silent)
     out = out[out["observation_type"] != "unknown"].reset_index(drop=True)
@@ -59,9 +63,6 @@ def labelled(frame, silent, terms):
     out = without_purse(label_rows(out))
     out["war_room"] = 1.0
     out[RULE] = 0.0
-    if terms:
-        from valuation_model.state_formula import with_terms
-        out = with_terms(out, terms)
     return out
 
 
@@ -145,16 +146,19 @@ def train(prep, seed=0, cfg=None, verbose=True):
 
     Returns a dict: teams (held-out rows with values, limits' curves and situation), numbers
     (a, b, c, f, bar, keen), history (one row per step), venue (what the home-ground numbers do),
-    needs (the weights of the needs formula), and the weights of the value network (model) and of
-    the bidding agent (agent).
+    and the weights of the value network (model, with the scalers of its inputs) and of the bidding
+    agent (agent).
     """
     cfg = cfg if cfg is not None else T.config
     settings = agent_settings(cfg)
-    data_cfg, model_cfg = cfg.get("data", {}) or {}, cfg.get("model", {}) or {}
+    data_cfg = cfg.get("data", {}) or {}
     silent, min_squad = data_cfg.get("silent_teams") or "sale_price", int(data_cfg.get("min_squad_size") or 18)
     clip = float(settings["clip"])
     train_df, val_df, encoders, roles = prep
-    train_df, val_df = (labelled(f, silent, model_cfg.get("state_formula")) for f in (train_df, val_df))
+    train_df, val_df = (labelled(f, silent) for f in (train_df, val_df))
+    short = bool(data_cfg.get("scarcity_index"))
+    if short:
+        train_df, val_df = with_scarcity(train_df), with_scarcity(val_df)
     tags = tag_table_from_frames(train_df, val_df)
     for f in (train_df, val_df):
         f["war_room"] = add_room(f, tags, min_squad)
@@ -190,6 +194,22 @@ def train(prep, seed=0, cfg=None, verbose=True):
             print({k: round(v, 3) if isinstance(v, float) else v for k, v in history[-1].items()}, flush=True)
         return result, n, (tr, phi_tr), (va, phi_va)
 
+    def own_value():
+        """
+        Per training row, the log value of its player before needs and auction state, from
+        networks that did not see that auction: a third of the auctions is left out at a time.
+        """
+        years, out, begin = sorted(train_df["auction_year"].unique()), np.zeros(len(train_df)), {"f": {k: 0.0 for k in KINDS}}
+        for part in range(GROUPS):
+            away = train_df["auction_year"].isin(years[part::GROUPS]).to_numpy()
+            rows = [train_df[m].reset_index(drop=True) for m in (~away, away)]
+            for r in rows:
+                r.attrs = dict(train_df.attrs)
+            with _config(data={"silent_teams": "base_price"}, model={"war_push": {"start": begin}}):
+                other = T.train_from_prepared((*rows, encoders, roles), seed=seed)
+            out[away] = predict(other, rows[1])["predicted_mu"].to_numpy(float)
+        return out
+
     result, numbers, tr, va = fit("values", {"f": {k: 0.0 for k in KINDS}})
 
     targets = role_targets(train_df, tags) if settings["role_targets"] is None else None
@@ -204,15 +224,17 @@ def train(prep, seed=0, cfg=None, verbose=True):
     for f, eds in zip((train_df, val_df), editions):
         f[RULE] = best_plan(f, eds, agent, clip)
 
+    if short:                                     # from here on a player still to come counts by his value
+        train_df, val_df = with_scarcity(train_df, own_value()), with_scarcity(val_df, va[0]["predicted_mu"])
+
     result, numbers, tr, va = fit("values with limits and wars", {**numbers, "f": share_of_plan()})
 
     teams = with_rule(val_df, va[0], numbers)          # what valuation_model/war_forecast.py reads
-    for c in ("playerName", "lower", "upper", "focus_team_needed_max", *VENUE):
+    for c in ("playerName", "lower", "upper", "focus_team_needed_max", *VENUE, *INDICES, *LEFT):
         if c in val_df:
             teams[c] = val_df[c].to_numpy()
     return {"teams": teams, "numbers": numbers, "history": pd.DataFrame(history), "venue": venue_check(result, val_df, va[0], numbers),
-            "needs": result["model"].auction.coefficients(result["val_dataset"].scalers["team_state_columns"]),
-            "model": result["model"].state_dict(), "agent": agent.net.state_dict()}
+            "model": result["model"].state_dict(), "scalers": result["val_dataset"].scalers, "agent": agent.net.state_dict()}
 
 
 def venue_check(result, rows, preds, numbers):

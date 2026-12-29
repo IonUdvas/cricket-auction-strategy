@@ -142,8 +142,8 @@ def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=
     bar of auction_model.train. mocks: {(year, lot): mock price in lakh} and
     miss (mock_miss) let a mock price say which of these auctions to believe.
     Returns (teams, samples).
-    teams:   the rows that can bid, with each team's chance to raise a hand and to buy, and the
-             chance that its limit (LIMIT) and its final bid (FINAL: the limit after the push it
+    teams:   the rows that can bid, with each team's chance to raise a hand and to buy, what it
+             pays for him on average (nothing when it does not buy), and the chance that its limit (LIMIT) and its final bid (FINAL: the limit after the push it
              gets once rivals fight) reach each of STEPS prices, evenly spaced in log price from
              the base price to the most it can pay. `distributions` turns these into normals.
     samples: {(year, lot): (base, log(price / base) or nan when unsold, hands in a war or 0)}.
@@ -167,8 +167,9 @@ def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=
         samples[key] = (base, log_price, count)
         at = np.linspace(0, 1, STEPS)[:, None, None] * room - 1e-9
         reach = np.concatenate([(x >= at).mean(axis=1) for x in (y, final)])
-        chances = np.vstack([hands.mean(axis=0), buys.mean(axis=0), (y > -np.inf).mean(axis=0), middle, spread, reach]).T
-        out.append(pd.concat([g, pd.DataFrame(chances, index=g.index, columns=["chance_hand", "chance_buys", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL])], axis=1))
+        pays = (buys * base * np.exp(np.nan_to_num(log_price))[:, None]).mean(axis=0)
+        chances = np.vstack([hands.mean(axis=0), buys.mean(axis=0), pays, (y > -np.inf).mean(axis=0), middle, spread, reach]).T
+        out.append(pd.concat([g, pd.DataFrame(chances, index=g.index, columns=["chance_hand", "chance_buys", "pays", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL])], axis=1))
     return pd.concat(out, ignore_index=True), samples
 
 
@@ -179,7 +180,7 @@ def pool(forecasts):
     middle: spread^2 = mean(spread^2) + variance of the middles.
     """
     teams, samples = [f[0] for f in forecasts], [f[1] for f in forecasts]
-    key, mean = ["auction_year", "auction_order", "team"], ["chance_hand", "chance_buys", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL, MIDDLE, SIGMA, TAU]
+    key, mean = ["auction_year", "auction_order", "team"], ["chance_hand", "chance_buys", "pays", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL, MIDDLE, SIGMA, TAU]
     grouped = pd.concat([t[key + mean].assign(square=t["value_spread"] ** 2) for t in teams]).groupby(key)
     average = grouped[[*mean, "square"]].mean()
     average["value_spread"] = np.sqrt(average.pop("square") + grouped["value_middle"].var(ddof=0))

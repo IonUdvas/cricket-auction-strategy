@@ -234,9 +234,6 @@ def value_frame(result, which):
     rows = data.training_df
     frame = frame.assign(**{c: rows[c].to_numpy(float) for c in KINDS.values()})
     years = rows["auction_year"].to_numpy()
-    if getattr(model.auction, "formula", False):
-        from valuation_model.state_formula import FormulaEffect
-        return frame, lambda y: FormulaEffect(model, data.scalers, rows[years == y])
     return frame, lambda y: NeedsEffect(model, data.scalers, rows[years == y])
 
 

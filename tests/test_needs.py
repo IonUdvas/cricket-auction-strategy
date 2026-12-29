@@ -159,3 +159,24 @@ def test_the_agent_values_a_player_at_the_squad_it_holds():
     assert np.allclose(late[2][:, NUM_ROLES:].sum(1), 13 - late[1])
     assert (late[3] >= wants(late[1], late[2])).all()
     assert len({round(v, 6) for v in late[4]}) > 1 and np.isfinite(out["total"]).all()
+
+
+def test_the_scarcity_index_follows_the_squads():
+    from valuation_model.scarcity import AUCTION, TEAM, with_scarcity
+    rows = auction(3).assign(auction_year=2020, isPlayerOverseas=lambda f: (f["auction_order"] % 2).astype(float))
+    value = np.random.default_rng(1).normal(size=LOTS)[rows["auction_order"] - 1]
+    plain, rows = with_scarcity(rows), with_scarcity(rows, value)
+    assert np.allclose(plain["worth_scarcity"], plain["focus_scarcity_max"])          # everyone counts 1: teams over players
+    assert (rows["worth_scarcity"] >= plain["worth_scarcity"] - 1e-9).all() and (rows["worth_scarcity"] > plain["worth_scarcity"]).any()
+    torch.manual_seed(0)
+    model = ValuationModel(player_dim=1, team_state_dim=len(TEAM), auction_state_dim=len(AUCTION), num_role_features=1, num_teams=3,
+                           auction_hidden_dims=(8,)).eval()
+    torch.nn.init.normal_(model.auction.head.weight, std=0.5)
+    scalers = {"team_state_columns": BlockScaler().fit(rows, TEAM), "auction_state_columns": BlockScaler().fit(rows, AUCTION)}
+    assert np.allclose(NeedsEffect(model, scalers, rows).recorded(rows), network_phi(model, scalers, rows), atol=1e-5)
+
+
+def test_a_better_player_still_to_come_counts_as_one_and_a_weaker_one_as_less():
+    from valuation_model.scarcity import worth_left
+    left = worth_left(np.ones((3, 1)), np.log([2.0, 1.0, 4.0]))
+    assert np.allclose(left[:, 0], [1 + 0.5 + 1, 1 + 1, 1])

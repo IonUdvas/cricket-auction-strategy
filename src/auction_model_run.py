@@ -42,7 +42,7 @@ def settings_for(change, steps, agent=None):
     from src import training as T
     from src.experiments import _deep_update
     cfg = _deep_update(copy.deepcopy(T.config), copy.deepcopy(change))
-    cfg["model"].update(shared_effect=True, state_formula=["gap", "overseas_used"])
+    cfg["model"]["shared_effect"] = True
     cfg["training"]["budget_steps"] = steps
     cfg["rl_double"] = {**(cfg.get("rl_double") or {}), **(agent or {})}
     return cfg

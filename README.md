@@ -22,14 +22,32 @@ For player *i* and team *j*, in the order in which things happen:
 ```
 log v_ij = m_ij + a_i + e_ij        a_i  ~ N(0, tau_i^2)      what all teams see in him together
                                     e_ij ~ N(0, sigma_ij^2)   the team's own opinion
-m_ij = mu_ij + b1 * n / (1 + n) + b2 * (overseas places used) / 8
+m_ij = mu_ij + log phi_ij
 ```
 
 `mu_ij` and `sigma_ij` come from a neural network that sees the player (record,
 form, roles, age, last salary, base price, how he fits the team's home grounds)
-and the team. `tau_i` comes from a second small network that never sees the
-team. `n` is how many players the team is short of in his role; the `b2` term
-counts for overseas players only (`valuation_model/state_formula.py`).
+and the team. `tau_i` comes from a small network that never sees the team.
+
+`phi` is a second network. It sees eight indices of the team's squad and the
+auction at that moment (`valuation_model/scarcity.py`):
+
+| Index | |
+|---|---|
+| own need | players of his role the team is short of |
+| cover | players it already holds in his role |
+| other needs | places it is short of in all roles together |
+| room | places left in the squad |
+| overseas | share of the 8 overseas places used, 0 for an Indian player |
+| demand | teams that still need his role |
+| scarcity | teams that need his role / players as good as him still to come |
+| stage | players still to come |
+
+In the scarcity index a player still to come counts `min(1, his value / the value
+of the player called)`. The value is the network's own, before needs, and for an
+auction it trains on it comes from a network that did not see that auction. The
+full 90 inputs that the indices replace are still built and can be used by leaving
+`data.scarcity_index` off.
 
 **2. Limit.** Where the team should stop. A reinforcement learning agent
 practises whole auctions with its purse, places and needs, and learns the price
@@ -81,8 +99,9 @@ in the order in which they happen (`src/auction_model.py`):
 1. a first fit of the values
 2. the agent learns its plan by practising auctions with those values, in which
    rivals fight wars by the same rules
-3. `f`, from the bids as they stand
-4. the final values with `a`, `b` and `c`, and then the threshold
+3. the scarcity index, with the values of step 1
+4. `f`, from the bids as they stand
+5. the final values with `a`, `b` and `c`, and then the threshold
 
 ### Extension: mock-auction prices
 
@@ -291,10 +310,12 @@ input_creation_2/     replay engine, player features, identity resolution
 src/                  training entry points
   auction_model.py              trains the model for one held-out auction
   auction_model_run.py          one fit per auction and seed, side by side
-  auction_model_report.py       forecasts, measures and team distributions
+  auction_model_report.py       forecasts, measures, confusion matrix, simulated against real auctions
+  auction_model_explain.py      what drives a value, which teams are alike, one player step by step
+  price_only.py                 the comparison: a standard regression from a player to his price
 valuation_model/      the parts of the model
   models.py                     the value network
-  state_formula.py              needs and overseas places
+  scarcity.py                   the scarcity index and the short list of needs inputs
   bidding_agent.py              the RL agent that sets the limits
   war_push.py                   threshold, hands and push, and the training loss
   war_forecast.py               simulated auctions, mock prices, distributions

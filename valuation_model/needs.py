@@ -68,6 +68,9 @@ class NeedsEffect:
         self.roles = lots[[f"role12_{r}" for r in ROLES]].to_numpy(float)
         self.own, self.gives = _own_roles(lots)
         self.supply = np.maximum(lots[[f"{r}_remaining" for r in ROLES]].to_numpy(float), 1.0)
+        # what valuation_model/scarcity.py adds to the rows
+        self.left = lots[[f"{r}_worth_left" for r in ROLES]].to_numpy(float) if "worth_scarcity" in lots else None
+        self.from_abroad = lots["isPlayerOverseas"].to_numpy(float) if "overseas_used" in lots else None
         self.squad = (rows["players_bought"] + rows["remaining_slots"]).astype(float).unique()
         if len(self.squad) != 1:
             raise ValueError("players_bought + remaining_slots differs between rows")
@@ -113,6 +116,10 @@ class NeedsEffect:
             mine = table[:, own]
             out.update({f"focus_{name}_max": mine.max(1), f"focus_{name}_mean": mine.mean(1)})
         out["focus_team_wants_any"] = (need[:, own] > 0).any(1).astype(float)
+        if self.left is not None:
+            out["needed_total"] = need.sum(1)
+            out["overseas_used"] = self.from_abroad[i] * (OVERSEAS_LIMIT - overseas) / OVERSEAS_LIMIT
+            out["worth_scarcity"] = (demand[:, own] / np.maximum(self.left[i][own], 1.0)).max(1)
         return out
 
     def __call__(self, i, slots, overseas, held, demand):

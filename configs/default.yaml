@@ -143,6 +143,10 @@ data:
   # "base_price": the old (0.01, basePrice). See
   # input_creation_2/silent_teams.py.
   silent_teams: sale_price
+  # Needs and auction state of the value network (src/auction_model.py): true
+  # gives it the eight indices of valuation_model/scarcity.py, false the 90
+  # inputs they stand for.
+  scarcity_index: false
 
   # Minimum squad a team must finish with (review finding L5). A team
   # keeps money for its unfilled minimum slots at the edition's lowest
