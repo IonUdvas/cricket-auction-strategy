@@ -235,8 +235,9 @@ The value of an average player of that auction, the factor by which each idea mo
 | Stage of the auction | × 1.10 | × 1.08 | × 1.10 |
 | Which team it is | × 1.01 | × 0.96 | × 1.02 |
 | Value, crore | 2.29 | 2.24 | 2.24 |
-| Limit, crore | none | none | none |
-| Limit in a war, crore | none | none | none |
+| Training runs that pay the base price | 3 of 5 | 2 of 5 | 3 of 5 |
+| Limit, crore | 2.19 | 2.29 | 2.13 |
+| Limit in a war, crore | 2.22 | 2.43 | 2.15 |
 | Base price, crore | 2.00 | 2.00 | 2.00 |
 
 **Matheesha Pathirana, 2027** (base 2, really 28.0)
@@ -256,11 +257,12 @@ The value of an average player of that auction, the factor by which each idea mo
 | Stage of the auction | × 1.04 | × 1.02 | × 1.02 |
 | Which team it is | × 1.01 | × 1.01 | × 0.98 |
 | Value, crore | 1.68 | 1.61 | 1.60 |
-| Limit, crore | none | none | none |
-| Limit in a war, crore | none | none | none |
+| Training runs that pay the base price | 1 of 5 | 0 of 5 | 0 of 5 |
+| Limit, crore | 2.28 | none | none |
+| Limit in a war, crore | 2.40 | none | none |
 | Base price, crore | 2.00 | 2.00 | 2.00 |
 
-"None": at its middle value the team would not pay the base price. A limit below the war threshold gets no push. These are middle values. The price is the second-highest pushed limit of all teams, each with its own spread around its middle, so it can lie far above them.
+At its middle value a team may or may not pay the base price, and the training runs need not agree. The table says in how many of them it does, and the two limits are averaged over those runs only, so a limit can be above the averaged value. A limit below the war threshold gets no push. These are middle values. The price is the second-highest pushed limit of all teams, each with its own spread around its middle, so it can lie far above them.
 
 ## Appendix: all auctions
 
