@@ -261,12 +261,27 @@ def bids_alike(teams, alike):
     return pd.Series(alike.to_numpy()[up]).corr(pd.Series(real[up]), method="spearman")
 
 
+PAYS = "training runs in which the team pays the base price"
+
+
+def _over_runs(d, top):
+    """The rows of `steps`, one per team and training run in logs, put together: one column per team."""
+    d = d.replace(-np.inf, np.nan).groupby("team")
+    pays = d["limit"].count()
+    d = np.exp(d.mean()).sort_values("value", ascending=False).head(top)
+    money = ["average player", "value", "limit", "limit in a war", "base price"]
+    d[money] = d[money] / 100
+    d.insert(d.columns.get_loc("limit"), PAYS, pays)
+    return d.T
+
+
 def steps(fits, parts, nets, teams, year, player, top=3):
     """
     One player from the average value to the pushed limit, for the teams that value him most:
     first the factor of every idea, then value, limit and limit after the push, in crore. The
-    training runs are averaged on the log scale. No limit (blank): at this value the team does not
-    pay the base price.
+    training runs are averaged on the log scale. The runs need not agree on whether the team pays
+    the base price at its middle value: the table says how many do, and the two limits are averaged
+    over those runs only (blank if there is none).
     """
     out = []
     for job, n in nets.items():
@@ -287,8 +302,4 @@ def steps(fits, parts, nets, teams, year, player, top=3):
             hands = max(2.0, mine["chance_hand"].sum())
             after = float(pushed(y, room, push_size(hands - 1.0, k["a"], k["b"], k["c"]), bar)[0, 0]) if y[0, 0] >= bar else y[0, 0]
             out.append({"team": n.rows["team"].iloc[i], "average player": start[i], **p.iloc[i], "value": value, "limit": np.log(base) + y[0, 0], "limit in a war": np.log(base) + after, "base price": np.log(base)})
-    d = pd.DataFrame(out).groupby("team").mean().replace(-np.inf, np.nan).sort_values("value", ascending=False).head(top)
-    money = ["average player", "value", "limit", "limit in a war", "base price"]
-    d = np.exp(d)
-    d[money] = d[money] / 100
-    return d.T
+    return _over_runs(pd.DataFrame(out), top)

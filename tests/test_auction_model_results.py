@@ -100,3 +100,15 @@ def test_the_price_only_network_sees_no_team_and_no_auction():
     other = now.assign(focus_scarcity_max=9.0, venue_bat_fit_home=9.0, auctionPrice=now["auctionPrice"].to_numpy()[::-1]); other.attrs = frame.attrs
     assert np.allclose(p["typical"], price_only.forecast(before, other, runs=1)[0]["typical"])        # neither the price of this auction nor its state matters
     assert (p["typical"] >= p["base"]).all() and p["expected"].corr(p["paid"], method="spearman") > 0.5
+
+
+def test_a_limit_is_averaged_over_the_runs_that_have_one():
+    """A run in which the team would not pay the base price must not wipe out the others."""
+    log, none = np.log, -np.inf
+    rows = pd.DataFrame({"team": ["A", "A", "B", "B"], "average player": log(100.0), "value": log([300.0, 200.0, 150.0, 150.0]),
+                         "limit": [log(250.0), none, none, none], "limit in a war": [log(400.0), none, none, none], "base price": log(200.0)})
+    d = explain._over_runs(rows, top=2)
+    assert list(d.columns) == ["A", "B"]
+    assert d.loc[explain.PAYS].tolist() == [1, 0]
+    assert d.loc["limit", "A"] == pytest.approx(2.5) and d.loc["limit in a war", "A"] == pytest.approx(4.0)
+    assert np.isnan(d.loc["limit", "B"])
