@@ -129,10 +129,10 @@ def build_player_crosswalk(con, source_glob, people_path, repo_root):
             SELECT p_bowl, bowl, team_bowl FROM {source_glob}
         )
         SELECT pid,
-               list(DISTINCT nm)   AS names,
-               list(DISTINCT team) AS teams,
-               count(*)            AS balls
-        FROM u WHERE pid IS NOT NULL GROUP BY pid
+               list_sort(list(DISTINCT nm))   AS names,
+               list_sort(list(DISTINCT team)) AS teams,
+               count(*)                       AS balls
+        FROM u WHERE pid IS NOT NULL GROUP BY pid ORDER BY pid
     """).df()
 
     people = pd.read_parquet(people_path)
@@ -208,11 +208,11 @@ def build_match_crosswalk(con, source_glob, deliveries_path):
         )
         SELECT u.p_match,
                min(u.date)                 AS date,
-               any_value(u.competition)    AS competition,
+               min(u.competition)          AS competition,
                list(DISTINCT x.person_id)  AS players
         FROM u JOIN xw x ON u.pid = x.cricinfo_id
         WHERE x.person_id IS NOT NULL
-        GROUP BY u.p_match
+        GROUP BY u.p_match ORDER BY u.p_match
     """).df()
     src["date"] = pd.to_datetime(src["date"], errors="coerce")
 
@@ -265,11 +265,13 @@ def build_match_crosswalk(con, source_glob, deliveries_path):
                                      "n_shared", "status"])
     mx = mx.merge(src[["p_match", "date", "competition"]], on="p_match", how="left")
 
-    # One Cricsheet match may be claimed once.  Keep the strongest claim.
+    # One Cricsheet match may be claimed once.  Keep the strongest claim, and
+    # of two equal ones (the same teams on two days) the one on its own date.
     got = mx["match_id"].notna()
     dupe = got & mx["match_id"].duplicated(keep=False)
     if dupe.any():
-        order = mx[dupe].sort_values("jaccard", ascending=False)
+        days_off = (mx["date"] - mx["match_id"].map(dict(zip(cs["match_id"], cs["date"])))).abs()
+        order = mx[dupe].assign(days_off=days_off).sort_values(["jaccard", "days_off", "p_match"], ascending=[False, True, True])
         losers = order.index[order["match_id"].duplicated(keep="first")]
         mx.loc[losers, ["match_id", "status"]] = [None, "duplicate_claim"]
 
@@ -364,6 +366,7 @@ def build_ball_attributes(con, combined_scan, deliveries_path):
         JOIN cs_pos  c ON c.match_id = a.match_id AND c.innings = a.innings
                       AND c.pos = s.pos
         LEFT JOIN xw xb ON xb.cricinfo_id = s.cricinfo_striker
+        ORDER BY c.match_id, c.innings, c.ball_seq
     """).df()
 
     # Verification: the two feeds must name the same batter on the same ball.
