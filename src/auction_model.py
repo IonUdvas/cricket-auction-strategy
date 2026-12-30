@@ -36,6 +36,7 @@ from src import settings, training
 from src.practice_auctions import average_price, editions_of, role_targets, season_frame, value_frame, without_purse
 from valuation_model.batching import lot_ids
 from valuation_model.bidding_agent import Agent
+from valuation_model.models import ValuationModel
 from valuation_model.scarcity import AUCTION, LEFT, TEAM, with_scarcity
 from valuation_model.squads import EditionArrays, eligible_rows, role_penalty_vector, role_tables
 from valuation_model.war_forecast import PRICE, WORTH, learn_bar, match_hands
@@ -142,6 +143,15 @@ class Fold:
         self.new["war_room"] = add_room(self.new, self.tables, self.min_squad, with_bids=False)      # its bids are what is forecast
         self.history = []
 
+    def saved(self, part):
+        """A value network of a finished training, on the rows of the held-out auction."""
+        new = training.normalise_prices(self.new, training.price_scale(self.new))
+        size = {k: len(self.new.attrs[c]) for k, c in (("player_dim", "player_feature_columns"), ("team_state_dim", "team_state_columns"),
+                                                       ("auction_state_dim", "auction_state_columns"), ("num_role_features", "role_columns"))}
+        model = ValuationModel.from_config(self.cfg, {**size, "num_teams": len(self.encoders.get_encoder("team").classes_)})
+        model.load_state_dict(part["model"])
+        return {"model": model.eval(), "new_dataset": IPLAuctionDataset(new, self.encoders, part["scalers"])}
+
     def note(self, step, began, **numbers):
         self.history.append({"step": step, **numbers, "seconds": time.time() - began})
         print({k: round(v, 3) if isinstance(v, float) else v for k, v in self.history[-1].items()}, flush=True)
@@ -179,15 +189,20 @@ class Fold:
             **{f"bar {k}": v for k, v in n["bar"].items()}, "keen": n["keen"]})
         return result, n, old, new
 
-    def practise(self, numbers, old, new):
-        """Step 2: the bidding agent, and its plan as the RULE columns of the rows."""
-        s = self.cfg["agent"]
+    def editions(self, numbers, *values):
+        """The auctions as the agent plays them, one list for each value_frame in `values`."""
         targets = role_targets(self.earlier, self.tables)
         war = {k: numbers[k] for k in ("a", "b", "c", "bar", "keen")}
-        editions = [editions_of(preds, self.tables, self.min_squad, war, s["paths"], self.seed, targets, needs) for preds, needs in (old, new)]
+        return [editions_of(preds, self.tables, self.min_squad, war, self.cfg["agent"]["paths"], self.seed, targets, needs) for preds, needs in values]
+
+    def new_agent(self, editions):
         penalty = average_price(self.earlier)
-        agent = Agent(editions[0][0].game.roles.shape[1], role_penalty_vector(penalty), penalty, s["money_weight"], seed=self.seed)
-        every = editions[0] + editions[1]
+        return Agent(editions[0].game.roles.shape[1], role_penalty_vector(penalty), penalty, self.cfg["agent"]["money_weight"], seed=self.seed)
+
+    def practise(self, numbers, old, new):
+        """Step 2: the bidding agent, and its plan as the RULE columns of the rows."""
+        s, editions = self.cfg["agent"], self.editions(numbers, old, new)
+        agent, every = self.new_agent(editions[0]), editions[0] + editions[1]
         agent.learn([e.game for e in every], [e.market for e in every], iterations=s["iterations"], episodes=s["episodes"])
         for f, eds in zip((self.earlier, self.new), editions):
             f[RULE] = best_plan(f, eds, agent, s["clip"])
@@ -209,6 +224,31 @@ class Fold:
         return out
 
 
+def held_out(rows, preds, numbers):
+    """What the forecast and the report read: the held-out rows with values, limits and situation."""
+    teams = with_rule(rows, preds, numbers)
+    for c in CARRIED:
+        teams[c] = rows[c].to_numpy()
+    return teams
+
+
+def forecast(fit, prepared, seed, cfg=None):
+    """
+    `teams` of `train` again, from the weights of a finished training and the table alone: nothing
+    is learned here. The earlier auctions in `prepared` only give the agent's squad targets and its
+    penalty for an empty place.
+    """
+    fold, first = Fold(prepared, seed, cfg or settings.load()), fit["first"]
+    values = value_frame(fold.saved(first), "new_dataset")
+    editions, = fold.editions(first["numbers"], values)
+    agent = fold.new_agent(editions)
+    agent.net.load_state_dict(fit["agent"])
+    fold.new[RULE] = best_plan(fold.new, editions, agent, fold.cfg["agent"]["clip"])
+    fold.new = label_rows(with_scarcity(fold.new, values[0]["predicted_mu"]), fit["numbers"]["bar"])
+    preds, _ = value_frame(fold.saved(fit), "new_dataset")
+    return held_out(fold.new, preds, fit["numbers"])
+
+
 def train(prepared, seed=0, cfg=None):
     """
     prepared: (rows of the earlier auctions, rows of the held-out one, encoders, role columns) of
@@ -216,19 +256,18 @@ def train(prepared, seed=0, cfg=None):
 
     Returns a dict: teams (held-out rows with values, curves of the limits and situation, what
     valuation_model/war_forecast.py reads), numbers (a, b, c, f, bar, keen), history (one row per
-    step), venue (what the home-ground numbers do), and the weights of the value network (model,
-    with the scalers of its inputs) and of the bidding agent (agent).
+    step), venue (what the home-ground numbers do), and all that `forecast` needs to work out teams
+    again: the weights of the value network (model, with the scalers of its inputs), of the bidding
+    agent (agent), and of the network of step 1 with its numbers (first), whose values the agent plays with.
     """
     fold = Fold(prepared, seed, cfg or settings.load())
-    _, numbers, old, new = fold.values("values", {"f": NO_PLAN})
+    start, numbers, old, new = fold.values("values", {"f": NO_PLAN})
+    first = {"model": start["model"].state_dict(), "scalers": start["scalers"], "numbers": numbers}
     agent = fold.practise(numbers, old, new)
     fold.earlier, fold.new = with_scarcity(fold.earlier, fold.own_value()), with_scarcity(fold.new, new[0]["predicted_mu"])
     result, numbers, _, (preds, _) = fold.values("values with limits and wars", {**numbers, "f": fold.plan_share()})
 
-    teams = with_rule(fold.new, preds, numbers)
-    for c in CARRIED:
-        teams[c] = fold.new[c].to_numpy()
-    return {"teams": teams, "numbers": numbers, "history": pd.DataFrame(fold.history), "venue": venue_check(result, fold.new, preds, numbers),
+    return {"teams": held_out(fold.new, preds, numbers), "numbers": numbers, "first": first, "history": pd.DataFrame(fold.history), "venue": venue_check(result, fold.new, preds, numbers),
             "model": result["model"].state_dict(), "scalers": result["scalers"], "agent": agent.net.state_dict()}
 
 

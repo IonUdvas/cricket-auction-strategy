@@ -90,6 +90,11 @@ def test_the_same_seed_gives_the_same_model(prepared, cfg, fit):
     pd.testing.assert_frame_equal(again["teams"], fit["teams"])
 
 
+def test_a_saved_model_forecasts_what_its_training_did(prepared, cfg, fit):
+    saved = {k: fit[k] for k in ("numbers", "first", "model", "scalers", "agent")}
+    pd.testing.assert_frame_equal(auction_model.forecast(saved, prepared, 0, cfg), fit["teams"])
+
+
 def test_from_a_fit_to_forecast_and_explanation(prepared, cfg, fit):
     increments = INCREMENTS.assign(season=2024)
     fits = {(2024, 0): {**fit, "job": (2024, 0)}}
