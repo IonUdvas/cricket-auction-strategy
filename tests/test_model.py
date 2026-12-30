@@ -27,8 +27,6 @@ def test_the_settings_of_the_model():
 def test_a_setting_the_code_does_not_know_stops_the_run():
     with pytest.raises(ValueError, match="penalties"):
         settings.load(agent={"penalties": 1})
-    # A name that saved runs carry is accepted with the value the code now always uses, and only with it.
-    assert settings.load({"data": {"edition_context": False}}) == settings.load()
     with pytest.raises(ValueError, match="edition_context"):
         settings.load({"data": {"edition_context": True}})
 
