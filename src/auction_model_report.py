@@ -280,8 +280,8 @@ def learned(fits):
 
 
 def venue(fits):
-    """What the home-ground numbers do, first training run of every auction."""
-    rows = {y: f["venue"] for (y, s), f in fits.items() if s == 0 and f["venue"]}
+    """What the home-ground numbers do, in the first training run of every auction that was saved with them."""
+    rows = {y: fits[y, s]["venue"] for y, s in sorted(fits, reverse=True) if fits[y, s].get("venue")}
     return pd.DataFrame(rows).T.sort_index()
 
 
