@@ -12,12 +12,12 @@ In one simulated auction of a player
 Learned here, from earlier auctions: the bar (`learn_bar`) and `keen` (`match_hands`).
 """
 
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 
 from input_creation_2.bid_increments import nearest_bid
+from input_creation_2.seasons import auction_kind
 from valuation_model.war_push import BAR, POINTS, bar_of, bid_step, play
 
 PRICE, WORTH = [f"price_{j}" for j in range(POINTS)], [f"worth_{j}" for j in range(POINTS)]
@@ -46,9 +46,9 @@ def draws_of(key, draws, K, seed=0):
     return rng.standard_normal(draws), rng.standard_normal((draws, K)), rng.gumbel(size=(draws, K))
 
 
-def kind_numbers(numbers, year, mega):
+def kind_numbers(numbers, year):
     """a, b, c, keen of the curve for this kind of auction."""
-    return {"a": numbers["a"], "b": numbers["b"], "c": numbers["c"]["mega" if year in mega else "mini"],
+    return {"a": numbers["a"], "b": numbers["b"], "c": numbers["c"][auction_kind(year)],
             "keen": numbers.get("keen", 0.0)}
 
 
@@ -82,7 +82,7 @@ def learn_bar(teams, sold, war, draws=200):
     return best[1]
 
 
-def match_hands(teams, real_hands, numbers, mega=(2018, 2022, 2025), draws=100, most=30.0):
+def match_hands(teams, real_hands, numbers, draws=100, most=30.0):
     """
     keen: the number with which simulated wars of the players who really had a
     war get as many hands, on average, as the real ones. real_hands: per row
@@ -93,7 +93,7 @@ def match_hands(teams, real_hands, numbers, mega=(2018, 2022, 2025), draws=100, 
         if g["_hands"].iloc[0] > 0 and len(g) >= 2:
             z, own, noise = draws_of(key, draws, len(g))
             y, room = limits(g, base, z, own)
-            ready.append((y, room, bar_of(base, done, numbers.get("bar")), noise, kind_numbers(numbers, key[0], mega), g["_hands"].iloc[0]))
+            ready.append((y, room, bar_of(base, done, numbers.get("bar")), noise, kind_numbers(numbers, key[0]), g["_hands"].iloc[0]))
     if not ready:
         return 0.0
     real = np.mean([r[-1] for r in ready])
@@ -138,7 +138,7 @@ def believe(log_price, log_mock, miss, rng):
     return np.minimum(np.searchsorted(np.cumsum(w) / w.sum(), at), len(p) - 1)
 
 
-def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=None, miss=None, increments=None):
+def forecast(teams, numbers, increments, draws=1000, seed=0, mocks=None, miss=None):
     """
     Every player of `teams` auctioned `draws` times. numbers: a, b, c, keen and
     bar of auction_model.train. mocks: {(year, lot): mock price in lakh} and
@@ -156,7 +156,7 @@ def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=
     for key, g, base, done in _lots(teams):
         z, own, noise = draws_of(key, draws, len(g), seed)
         y, room = limits(g, base, z, own)
-        fights, hands, push, final = play(y, room, bar_of(base, done, numbers.get("bar")), kind_numbers(numbers, key[0], mega), noise)
+        fights, hands, push, final = play(y, room, bar_of(base, done, numbers.get("bar")), kind_numbers(numbers, key[0]), noise)
         war, sold = fights.sum(axis=1) >= 2, (y > -np.inf).any(axis=1)
         second = np.partition(final, -2, axis=1)[:, -2] if len(g) > 1 else np.full(draws, -np.inf)
         buyer = np.where(war[:, None], final, y).argmax(axis=1)
@@ -205,7 +205,6 @@ def distributions(teams):
     pay it stops there. gap: the largest difference between the normal's chance
     and the simulated one, at any price.
     """
-    from scipy.stats import norm
     m, total = teams["value_middle"].to_numpy(float), teams["value_spread"].to_numpy(float)
     low, high = np.log(teams[PRICE[0]].to_numpy(float)), np.log(teams[PRICE[-1]].to_numpy(float))
     out = {"value_middle": m, "value_spread": total}

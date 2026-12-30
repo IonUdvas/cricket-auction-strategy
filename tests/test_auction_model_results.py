@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from src import auction_model_explain as explain, auction_model_report as report, price_only
+from valuation_model.scarcity import AUCTION, TEAM
 
 
 def players(**columns):
@@ -71,11 +72,9 @@ def test_the_parts_of_a_value_add_up_and_go_to_the_right_ideas():
 
 
 def test_every_input_has_an_idea():
-    ideas = {explain.group_of(c) for c in ("bat_average", "recent_bat_average", "ipl_matches", "age", "venue_bat_fit_home", "last_salary", "opener_needed", "overseas_used",
-                                           "remaining_slots", "worth_scarcity", "focus_demand_max", "remaining_batters", "finisher_scarcity", "players_remaining")}
-    assert len(ideas) == 9
-    assert explain.group_of("worth_scarcity") == explain.group_of("focus_scarcity_max") == explain.group_of("remaining_batters") == "Scarcity and demand"
-    assert explain.group_of("remaining_slots") == explain.group_of("needed_total") == "The team's needs and squad"
+    ideas = {explain.group_of(c) for c in ("bat_average", "recent_bat_average", "ipl_matches", "age", "venue_bat_fit_home", "last_salary", *TEAM, *AUCTION)}
+    assert ideas == {"Career record", "Recent form", "IPL record", "Age, capped, overseas", "Home grounds", "Base price and last salary",
+                     "The team's needs and squad", "Scarcity and demand", "Stage of the auction"}
 
 
 def test_teams_with_the_same_taste_are_alike():

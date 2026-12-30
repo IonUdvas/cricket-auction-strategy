@@ -1,6 +1,6 @@
 """
 As-of-date T20 player statistics, computed from Cricsheet-derived ball-by-ball
-data (see data_prep/build_bbb.py).
+data (pipelines/build_bbb.py).
 
 Design notes
 ------------
@@ -19,14 +19,7 @@ Design notes
 
 4. **Strictly `< as_of_date`.**  A match played *on* the auction date is not
    included.  This is the leakage boundary and it is tested.
-
-5. **Undefined is `None`, never 0.**  A player who has never bowled has
-   `economy = None`, not `0.0` (which would read as the best economy rate in
-   the dataset).  The flattening layer turns each of these into a value plus an
-   explicit `*_is_missing` indicator.
 """
-
-from __future__ import annotations
 
 import numpy as np
 import pandas as pd
@@ -93,11 +86,6 @@ class _AsOfIndex:
         j = min(j, k)
         return {q: float(arr[k] - arr[j]) for q, arr in self.cum.items()}
 
-    @property
-    def empty_totals(self):
-        return {q: 0.0 for q in self.cum}
-
-
 def _build_index(frame, key_col, quantity_cols):
     """
     frame          : player-innings rows, already sorted by (date, match, innings)
@@ -144,37 +132,14 @@ def _build_index(frame, key_col, quantity_cols):
 # ---------------------------------------------------------------------------
 
 BAT_QUANTITIES = (
-    "runs", "balls", "fours", "sixes", "dots", "outs", "innings", "new_match",
-    "runs_powerplay", "balls_powerplay",
-    "runs_middle", "balls_middle",
-    "runs_death", "balls_death",
-    # Boundaries split by phase.  Overall boundary% conflates a powerplay
-    # opener with a death hitter; the split is what separates them.
-    "boundaries_powerplay", "boundaries_middle", "boundaries_death",
-    # Shot quality, from ball_attributes.parquet.  Each rate carries its own
-    # denominator because coverage is partial and era-dependent: control runs
-    # IPL 2015-2025 but elevation only 2019-2024, so a player's control and
-    # aerial numbers are NOT computed over the same balls and a shared
-    # denominator would quietly misstate both.
-    "control_balls", "controlled",
-    "elev_balls", "aerial",
+    "runs", "balls", "fours", "sixes", "outs", "innings", "new_match",
+    *(f"{q}_{ph}" for ph in PHASES for q in ("runs", "balls")),
 )
-
 BOWL_QUANTITIES = (
-    "balls", "runs", "wickets", "dots", "wides", "noballs",
-    "innings", "new_match", "maidens",
-    "balls_powerplay", "runs_powerplay", "wickets_powerplay",
-    "balls_middle", "runs_middle", "wickets_middle",
-    "balls_death", "runs_death", "wickets_death",
-    "boundaries_conceded_powerplay", "boundaries_conceded_middle",
-    "boundaries_conceded_death",
-    # A bowler's false-shot rate is the mirror of the batter's control rate:
-    # the same ball, scored from the other end.
-    "control_balls", "false_shots",
-    "elev_balls", "aerial_conceded",
+    "balls", "runs", "wickets", "dots", "innings", "new_match",
+    *(f"{q}_{ph}" for ph in PHASES for q in ("balls", "runs")),
 )
-
-FIELD_QUANTITIES = ("catches", "stumpings", "run_out_involvements")
+FIELD_QUANTITIES = ("catches", "stumpings")
 
 
 class PlayerStatsAggregator:
@@ -186,7 +151,7 @@ class PlayerStatsAggregator:
     competitions : iterable of str, optional
         Restrict to these `competition` values.  `None` uses everything.
     fielding : DataFrame, optional
-        fielding.parquet.  Enables catch/stumping/run-out counts.
+        fielding.parquet, for the catches and stumpings.
     """
 
     def __init__(self, deliveries, competitions=None, fielding=None):
@@ -194,8 +159,8 @@ class PlayerStatsAggregator:
             "match_id", "match_date", "competition", "innings",
             "striker_id", "non_striker_id", "bowler_id", "player_out_id",
             "player_out_counts", "runs_batter", "runs_conceded_bowler",
-            "ball_faced", "legal_ball", "is_four", "is_six", "is_dot_batter",
-            "bowler_credited", "wides", "noballs", "over", "phase",
+            "ball_faced", "legal_ball", "is_four", "is_six", "byes", "legbyes",
+            "bowler_credited", "phase",
         }
         missing = required - set(deliveries.columns)
         if missing:
@@ -216,8 +181,6 @@ class PlayerStatsAggregator:
                 f"{n} deliveries have a null match_date; fix the build step "
                 f"rather than silently dropping them here"
             )
-
-        self.competitions = competitions
 
         # One global vocabulary for person ids.  Every fold below works on
         # int32 codes rather than Python strings: at a few million deliveries
@@ -241,7 +204,6 @@ class PlayerStatsAggregator:
             "dates": dates,
             "match": match_codes,
             "innings": d["innings"].to_numpy().astype(np.int16),
-            "over": d["over"].to_numpy().astype(np.int16),
             "phase": d["phase"].to_numpy(),
             **ids,
         }
@@ -267,17 +229,6 @@ class PlayerStatsAggregator:
             _build_index(self._field_innings, "player_code", FIELD_QUANTITIES)
             if self._field_innings is not None else {}
         )
-
-        # Debut date per player, for a cheap "has any history" test.
-        self._first_seen = {}
-        for store in (self._bat, self._bowl, self._field):
-            for code, idx in store.items():
-                pid_ = self._vocab[code]
-                first = idx.dates[0]
-                if pid_ not in self._first_seen or first < self._first_seen[pid_]:
-                    self._first_seen[pid_] = first
-
-        self._cache = {}
 
     # -- folding -----------------------------------------------------------
     #
@@ -327,54 +278,24 @@ class PlayerStatsAggregator:
             out[name] = np.bincount(codes, weights=values, minlength=ng)
         return pd.DataFrame(out)
 
-    @staticmethod
-    def _optional(d, column, n):
-        """
-        A ball_attributes column, or zeros when it was never merged in.
-
-        Shot quality is an *enrichment*: the aggregator has to keep working on
-        a bare build_bbb delivery frame, and it has to give the same answers
-        it always did on one.  A missing column therefore contributes zero to
-        both numerator and denominator, which makes every derived rate `None`
-        rather than a fabricated 0.0.
-        """
-        if column not in d.columns:
-            return np.zeros(n, dtype=np.float64)
-        return d[column].to_numpy(dtype=np.float64, na_value=0.0)
-
     @classmethod
     def _fold_batting(cls, d, c):
         phase = c["phase"]
-        n = len(d)
         runs = d["runs_batter"].to_numpy(dtype=np.float64)
         balls = d["ball_faced"].to_numpy().astype(np.float64)
         fours = d["is_four"].to_numpy().astype(np.float64)
         sixes = d["is_six"].to_numpy().astype(np.float64)
-
-        # `has_control` / `has_elevation` are the coverage flags written by
-        # build_shot_attributes; they are the denominators, and they are not
-        # interchangeable (see BAT_QUANTITIES).
-        ctrl_den = cls._optional(d, "has_control", n)
-        ctrl_num = cls._optional(d, "is_controlled_wide", n) * ctrl_den
-        elev_den = cls._optional(d, "has_elevation", n)
-        elev_num = cls._optional(d, "is_aerial", n) * elev_den
 
         q = {
             "runs": runs,
             "balls": balls,
             "fours": fours,
             "sixes": sixes,
-            "dots": d["is_dot_batter"].to_numpy().astype(np.float64),
-            "control_balls": ctrl_den,
-            "controlled": ctrl_num,
-            "elev_balls": elev_den,
-            "aerial": elev_num,
         }
         for ph in PHASES:
             m = (phase == ph).astype(np.float64)
             q[f"runs_{ph}"] = runs * m
             q[f"balls_{ph}"] = balls * m
-            q[f"boundaries_{ph}"] = (fours + sixes) * m
 
         striker = c["striker_id"]
         valid = striker >= 0
@@ -435,37 +356,16 @@ class PlayerStatsAggregator:
             & ((d["byes"].to_numpy() + d["legbyes"].to_numpy()) == 0)
         ).astype(np.float64)
 
-        n = len(d)
-        boundaries = (
-            d["is_four"].to_numpy().astype(np.float64)
-            + d["is_six"].to_numpy().astype(np.float64)
-        )
-        ctrl_den = cls._optional(d, "has_control", n)
-        # False shot is the complement of control on the balls where a
-        # judgement exists -- not `1 - rate`, which would count every
-        # unjudged ball as a false shot.
-        false_num = (1.0 - cls._optional(d, "is_controlled_wide", n)) * ctrl_den
-        elev_den = cls._optional(d, "has_elevation", n)
-        elev_num = cls._optional(d, "is_aerial", n) * elev_den
-
         q = {
             "balls": legal,
             "runs": runs,
             "wickets": wkts,
             "dots": dots,
-            "wides": d["wides"].to_numpy(dtype=np.float64),
-            "noballs": d["noballs"].to_numpy(dtype=np.float64),
-            "control_balls": ctrl_den,
-            "false_shots": false_num,
-            "elev_balls": elev_den,
-            "aerial_conceded": elev_num,
         }
         for ph in PHASES:
             m = (phase == ph).astype(np.float64)
             q[f"balls_{ph}"] = legal * m
             q[f"runs_{ph}"] = runs * m
-            q[f"wickets_{ph}"] = wkts * m
-            q[f"boundaries_conceded_{ph}"] = boundaries * m
 
         bowler = c["bowler_id"]
         valid = bowler >= 0
@@ -474,27 +374,6 @@ class PlayerStatsAggregator:
             c["dates"][valid], {k: v[valid] for k, v in q.items()},
         )
 
-        # Maidens: an over in which the bowler concedes nothing at all.  The
-        # over key stays integer -- building a string key here would allocate
-        # one Python object per delivery.
-        n_over = int(c["over"].max()) + 1
-        over_key = c["match"].astype(np.int64) * n_over + c["over"]
-        over_codes, ng = cls._codes(
-            bowler[valid], over_key[valid].astype(np.int64), c["innings"][valid]
-        )
-        over_runs = np.bincount(over_codes, weights=runs[valid], minlength=ng)
-        over_balls = np.bincount(over_codes, weights=legal[valid], minlength=ng)
-        maiden_over = ((over_runs == 0) & (over_balls > 0)).astype(np.float64)
-        first = cls._first_index(over_codes, ng)
-        maidens = cls._fold(
-            bowler[valid][first], c["match"][valid][first],
-            c["innings"][valid][first], c["dates"][valid][first],
-            {"maidens": maiden_over},
-        )
-
-        keys = ["player_code", "match_code", "innings_no"]
-        folded = folded.merge(maidens.drop(columns="match_date"), on=keys, how="left")
-        folded["maidens"] = folded["maidens"].fillna(0.0)
         folded["innings"] = 1.0
         return _finalise(folded)
 
@@ -568,82 +447,41 @@ class PlayerStatsAggregator:
                 # reaches this table -- it is the bowler's own catch.
                 "catches": (kind == "caught").astype(np.float64),
                 "stumpings": (kind == "stumped").astype(np.float64),
-                "run_out_involvements": (kind == "run out").astype(np.float64),
             },
         )
         return _finalise(folded)
 
     # -- queries -----------------------------------------------------------
 
-    def known_players(self):
-        return set(self._first_seen)
-
-    def get_player_stats(self, player_id, as_of_date, recent_matches=20):
+    def get_player_stats(self, player_id, as_of_date, recent_matches=None):
         """
-        Career totals and derived metrics for `player_id` strictly *before*
-        `as_of_date`, plus the same metrics over the player's most recent
-        `recent_matches` matches.
+        The totals of `player_id` strictly before `as_of_date`:
 
-        Returns a nested dict.  Metrics that are undefined for the player's
-        record (average with no dismissals, economy with no balls) are `None`.
+            {"matches", "batting": {...}, "bowling": {...}, "fielding": {...}}
 
-        The `recent` block answers a different question from the career block
-        and the auction cares more about it: a 34-year-old with a great career
-        and a bad last season is priced on the last season.  Set
-        `recent_matches=None` to skip it.
+        and, when `recent_matches` is given, "recent": the batting and bowling totals of that many
+        last matches.  A player without a record gets zeros.
         """
-        stamp = pd.Timestamp(as_of_date)
-        key = (player_id, stamp, recent_matches)
-        if key in self._cache:
-            return self._cache[key]
-
-        ts = stamp.to_datetime64()
+        ts = pd.Timestamp(as_of_date).to_datetime64()
         code = self._code_of.get(player_id)
-        bat_idx = self._bat.get(code)
-        bowl_idx = self._bowl.get(code)
-        field_idx = self._field.get(code)
-        appear_idx = self._appear.get(code)
 
-        bat = bat_idx.upto(ts) if bat_idx else {q: 0.0 for q in BAT_QUANTITIES}
-        bowl = bowl_idx.upto(ts) if bowl_idx else {q: 0.0 for q in BOWL_QUANTITIES}
-        field = (field_idx.upto(ts) if field_idx
-                 else {q: 0.0 for q in FIELD_QUANTITIES})
-        appear = (appear_idx.upto(ts) if appear_idx
-                  else {"new_match": 0.0, "innings": 0.0})
+        def totals(store, quantities, window=None):
+            index = store.get(code)
+            if index is None:
+                return dict.fromkeys(quantities, 0)
+            found = index.upto(ts) if window is None else index.window(ts, window)
+            return {q: int(v) for q, v in found.items()}
 
-        result = {
-            "player_id": player_id,
-            "as_of_date": pd.Timestamp(as_of_date),
-            "has_history": bool(appear["innings"]),
-            "experience": {
-                "matches": int(appear["new_match"]),
-                "batting_matches": int(bat["new_match"]),
-                "bowling_matches": int(bowl["new_match"]),
-                "batting_innings": int(bat["innings"]),
-                "bowling_innings": int(bowl["innings"]),
-            },
-            "batting": {"raw": _as_int(bat), "metrics": _batting_metrics(bat)},
-            "bowling": {"raw": _as_int(bowl), "metrics": _bowling_metrics(bowl)},
-            "fielding": _as_int(field),
+        out = {
+            "matches": totals(self._appear, ("new_match",))["new_match"],
+            "batting": totals(self._bat, BAT_QUANTITIES),
+            "bowling": totals(self._bowl, BOWL_QUANTITIES),
+            "fielding": totals(self._field, FIELD_QUANTITIES),
         }
-
         if recent_matches:
-            r_bat = (bat_idx.window(ts, recent_matches) if bat_idx
-                     else {q: 0.0 for q in BAT_QUANTITIES})
-            r_bowl = (bowl_idx.window(ts, recent_matches) if bowl_idx
-                      else {q: 0.0 for q in BOWL_QUANTITIES})
-            result["recent"] = {
-                "window_matches": recent_matches,
-                "batting_matches": int(r_bat["new_match"]),
-                "bowling_matches": int(r_bowl["new_match"]),
-                "batting": {"raw": _as_int(r_bat),
-                            "metrics": _batting_metrics(r_bat)},
-                "bowling": {"raw": _as_int(r_bowl),
-                            "metrics": _bowling_metrics(r_bowl)},
-            }
-
-        self._cache[key] = result
-        return result
+            out["recent"] = {"batting": totals(self._bat, BAT_QUANTITIES, recent_matches),
+                             "bowling": totals(self._bowl, BOWL_QUANTITIES, recent_matches)}
+        return out
 
 
 def _finalise(frame):
@@ -657,165 +495,3 @@ def _finalise(frame):
         ~frame.duplicated(["player_code", "match_code"])
     ).astype(np.int32)
     return frame
-
-
-def _as_int(d):
-    return {k: int(v) for k, v in d.items()}
-
-
-def _ratio(num, den, scale=1.0):
-    return (scale * num / den) if den else None
-
-
-def _batting_metrics(b):
-    m = {
-        "average": _ratio(b["runs"], b["outs"]),
-        "strike_rate": _ratio(b["runs"], b["balls"], 100.0),
-        "boundary_percentage": _ratio(b["fours"] + b["sixes"], b["balls"]),
-        "dot_ball_percentage": _ratio(b["dots"], b["balls"]),
-        "balls_per_dismissal": _ratio(b["balls"], b["outs"]),
-        "runs_per_innings": _ratio(b["runs"], b["innings"]),
-        # Control is the batter-side shot-quality measure; false shot % is
-        # its complement and is reported for bowlers.  Both are `None` until
-        # the player has a ball with a control judgement on it, which for the
-        # IPL means 2015 onwards and for most other leagues means never.
-        "control_percentage": _ratio(b["controlled"], b["control_balls"]),
-        "false_shot_percentage": _ratio(
-            b["control_balls"] - b["controlled"], b["control_balls"]),
-        # Share of *shots actually made* that went in the air.  The
-        # denominator excludes plays-and-misses, leaves and hit-pads; see
-        # pipelines/build_shot_attributes.py.
-        "aerial_percentage": _ratio(b["aerial"], b["elev_balls"]),
-    }
-    for ph in PHASES:
-        m[f"strike_rate_{ph}"] = _ratio(b[f"runs_{ph}"], b[f"balls_{ph}"], 100.0)
-        m[f"balls_share_{ph}"] = _ratio(b[f"balls_{ph}"], b["balls"])
-        m[f"runs_{ph}"] = b[f"runs_{ph}"]
-        m[f"boundary_percentage_{ph}"] = _ratio(
-            b[f"boundaries_{ph}"], b[f"balls_{ph}"])
-    return m
-
-
-def _bowling_metrics(b):
-    m = {
-        "economy": _ratio(b["runs"], b["balls"], 6.0),
-        "average": _ratio(b["runs"], b["wickets"]),
-        "strike_rate": _ratio(b["balls"], b["wickets"]),
-        "dot_ball_percentage": _ratio(b["dots"], b["balls"]),
-        "wickets_per_innings": _ratio(b["wickets"], b["innings"]),
-        "extras_per_ball": _ratio(b["wides"] + b["noballs"], b["balls"]),
-        "false_shot_percentage": _ratio(b["false_shots"], b["control_balls"]),
-        "control_conceded_percentage": _ratio(
-            b["control_balls"] - b["false_shots"], b["control_balls"]),
-        "aerial_conceded_percentage": _ratio(b["aerial_conceded"], b["elev_balls"]),
-    }
-    for ph in PHASES:
-        m[f"economy_{ph}"] = _ratio(b[f"runs_{ph}"], b[f"balls_{ph}"], 6.0)
-        m[f"balls_share_{ph}"] = _ratio(b[f"balls_{ph}"], b["balls"])
-        m[f"strike_rate_{ph}"] = _ratio(b[f"balls_{ph}"], b[f"wickets_{ph}"])
-        m[f"runs_{ph}"] = b[f"runs_{ph}"]
-        m[f"boundary_percentage_{ph}"] = _ratio(
-            b[f"boundaries_conceded_{ph}"], b[f"balls_{ph}"])
-    return m
-
-
-# ---------------------------------------------------------------------------
-# Feature table
-# ---------------------------------------------------------------------------
-
-class PlayerFeatureBuilder:
-    """
-    Flattens `PlayerStatsAggregator` output into one numeric row per player.
-
-    Every metric that can be undefined is emitted as a pair:
-        <name>              the value, with a neutral fill when undefined
-        <name>_is_missing   1.0 when it was undefined, else 0.0
-
-    so a model can learn a separate offset for "no data" instead of reading the
-    fill as a real measurement.
-    """
-
-    def __init__(self, aggregator, missing_fill=0.0):
-        self.aggregator = aggregator
-        self.missing_fill = float(missing_fill)
-
-    def build_feature_table(self, players, as_of_date, id_column="player_id"):
-        """
-        players : DataFrame with `id_column` (and optionally `playerName`),
-                  or a plain iterable of ids.
-
-        Returns one row per *distinct* id, in the input's first-seen order.
-        """
-        if isinstance(players, pd.DataFrame):
-            if id_column not in players.columns:
-                raise ValueError(f"players frame has no '{id_column}' column")
-            frame = players.drop_duplicates(id_column).reset_index(drop=True)
-            ids = frame[id_column].tolist()
-            labels = (frame["playerName"].tolist()
-                      if "playerName" in frame.columns else [None] * len(ids))
-        else:
-            ids, seen = [], set()
-            for p in players:
-                if p not in seen:
-                    seen.add(p)
-                    ids.append(p)
-            labels = [None] * len(ids)
-
-        rows = [
-            self.flatten(self.aggregator.get_player_stats(pid_, as_of_date), label)
-            for pid_, label in zip(ids, labels)
-        ]
-        out = pd.DataFrame(rows)
-        out.insert(0, id_column, ids)
-
-        assert len(out) == len(ids), "feature table lost or gained rows"
-        assert out[id_column].is_unique, "feature table has duplicate player ids"
-        return out
-
-    def flatten(self, stats, label=None):
-        bat_raw = stats["batting"]["raw"]
-        bat_met = stats["batting"]["metrics"]
-        bowl_raw = stats["bowling"]["raw"]
-        bowl_met = stats["bowling"]["metrics"]
-        exp = stats["experience"]
-        field = stats["fielding"]
-
-        row = {}
-        if label is not None:
-            row["playerName"] = label
-
-        row["has_history"] = float(stats["has_history"])
-
-        for k, v in exp.items():
-            row[f"exp_{k}"] = float(v)
-
-        for k in ("runs", "balls", "fours", "sixes", "dots", "outs",
-                  "runs_powerplay", "balls_powerplay",
-                  "runs_middle", "balls_middle",
-                  "runs_death", "balls_death"):
-            row[f"bat_{k}"] = float(bat_raw[k])
-
-        for k in ("balls", "runs", "wickets", "dots", "wides", "noballs", "maidens",
-                  "balls_powerplay", "runs_powerplay", "wickets_powerplay",
-                  "balls_middle", "runs_middle", "wickets_middle",
-                  "balls_death", "runs_death", "wickets_death"):
-            row[f"bowl_{k}"] = float(bowl_raw[k])
-
-        for k, v in field.items():
-            row[f"field_{k}"] = float(v)
-
-        for k, v in bat_met.items():
-            self._put(row, f"bat_{k}", v)
-        for k, v in bowl_met.items():
-            self._put(row, f"bowl_{k}", v)
-
-        return row
-
-    def _put(self, row, name, value):
-        row[name] = self.missing_fill if value is None else float(value)
-        row[f"{name}_is_missing"] = 1.0 if value is None else 0.0
-
-
-def feature_columns(feature_df, id_column="player_id"):
-    """The numeric feature block of a table from `build_feature_table`."""
-    return [c for c in feature_df.columns if c not in (id_column, "playerName")]

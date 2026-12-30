@@ -50,13 +50,11 @@ What each bid says about a team's limit:
     unsold                   below the base price
 """
 
-from __future__ import annotations
-
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from valuation_model.losses import SharedEffectIntervalLoss, _lot_mean
+from valuation_model.losses import SharedEffectLikelihood
 
 BAR = {"p": 0.45, "g": 0.5, "h": 0.0}       # where the learning starts
 POINTS = 8                      # of the bidding rule, from the base price to the most a team can pay
@@ -163,7 +161,7 @@ def label_rows(frame, bar=None):
     (0 without a war), lifts the upper end of a silent team on a lot sold at
     base from the base price to the bar, and the lower end of a team that
     fought to the bar (unless its bids stopped below it). `frame` has war_mega and
-    data.silent_teams applied; the ends as they were are kept in seen_lower and
+    went through relabel_silent_teams; its ends are kept in seen_lower and
     seen_upper, so that a new bar can be applied to the same rows.
     """
     base = frame["basePrice"].to_numpy(float)
@@ -189,8 +187,11 @@ def label_rows(frame, bar=None):
     return out
 
 
-class WarPushLoss(SharedEffectIntervalLoss):
-    """The lot likelihood of values, read from war bids as in the module docstring."""
+class WarPushLoss(SharedEffectLikelihood):
+    """
+    -log likelihood per row of the bids, read as in the module docstring. It also holds the
+    numbers of the push (pi_0, pi_half, pi_max) and the share f, learned with the values or not.
+    """
 
     def __init__(self, learn_push=True, start=None, learn_f=False, **kwargs):
         super().__init__(**kwargs)
@@ -212,20 +213,20 @@ class WarPushLoss(SharedEffectIntervalLoss):
         a, b, c, f = (v.detach().tolist() for v in self._now())
         return {"a": a, "b": b, "c": dict(zip(KINDS, c)), "f": dict(zip(KINDS, f))}
 
-    def values_behind(self, lower, upper, war, capped):
-        """The interval of values behind each interval of bids."""
+    def values_behind(self, lower, upper, war):
+        """The interval of values behind each interval of bids. war: (N, len(COLUMNS))."""
         base, bar, hands, mega = war[:, 0], war[:, 1], war[:, 3], (war[:, 4] > 0).long()
         room = war[:, 2].clamp(min=1e-3)
         left_over = (room - bar).clamp(min=1e-3)
         a, b, c, f = self._now()
         rivals = (hands - 1).clamp(min=0)
-        k = torch.where(hands > 0, a + c[mega] * rivals / (b + rivals), torch.zeros_like(room))
+        push = torch.where(hands > 0, a + c[mega] * rivals / (b + rivals), torch.zeros_like(room))
 
-        def value(bid, keep):
+        def value(bid):
             y = torch.log(bid / base)
             x = ((y - bar) / left_over).clamp(1e-6, 1 - 1e-6)
-            before = bar + left_over * torch.sigmoid(torch.log(x) - torch.log1p(-x) - k)
-            limit = torch.where((hands > 0) & (y > bar) & (y < bar + left_over) & ~keep, before, y)
+            before = bar + left_over * torch.sigmoid(torch.log(x) - torch.log1p(-x) - push)
+            limit = torch.where((hands > 0) & (y > bar) & (y < bar + left_over), before, y)
             # log(value) = log(limit) + f x how far the best plan's value is from its price there
             at = (limit / room).clamp(0, 1) * (POINTS - 1)
             j = at.detach().floor().clamp(max=POINTS - 2).long()
@@ -233,20 +234,11 @@ class WarPushLoss(SharedEffectIntervalLoss):
             left, right = rule.gather(1, j[:, None])[:, 0], rule.gather(1, j[:, None] + 1)[:, 0]
             return base * torch.exp(limit + f[mega] * (left + (at - j) * (right - left)))
 
-        lo, up = value(lower, torch.zeros_like(capped)), value(upper, capped)
+        lo, up = value(lower), value(upper)
         lo = torch.where(lower >= base * (1 - 1e-6), lo, lower)         # a lower end below any bid says nothing
         return lo, torch.maximum(up, lo * (1 + 1e-4))
 
-    def forward(self, mu, sigma, lower_bid, upper_bid, tau=None, lot_index=None, observation_type=None,
-                weight=None, open_upper=None, war=None):
+    def forward(self, mu, sigma, tau, lower_bid, upper_bid, lot_index, war):
         mu, sigma, tau = (x.reshape(-1).double() for x in (mu, sigma, tau))
-        capped = torch.as_tensor(np.asarray(observation_type) == "right", device=mu.device)
-        lo, up = self.values_behind(lower_bid.reshape(-1).double(), upper_bid.reshape(-1).double(), war.double(), capped)
-        w = torch.ones_like(mu) if weight is None else weight.reshape(-1).double()
-        L, *_ = self.lot_log_likelihood(mu, sigma, tau, lot_index, lo, up, weight=w)
-        total = L.sum()
-        nll = (-total / len(mu)).to(torch.float32)
-        return {"loss": (-total / w.sum()).to(torch.float32), "nll": nll.detach(), "likelihood": torch.exp(-nll.detach()),
-                "nll_per_lot": -total.detach() / len(L), "interval_probability": torch.exp(-nll.detach()),
-                "interval_loss": nll.detach(), "tau_mean": tau.mean().detach(),
-                "num_lots": torch.tensor(float(len(L))), "num_samples": torch.tensor(float(len(mu)))}
+        lo, up = self.values_behind(lower_bid.reshape(-1).double(), upper_bid.reshape(-1).double(), war.double())
+        return (-self.lot_log_likelihood(mu, sigma, tau, lot_index, lo, up).sum() / len(mu)).to(torch.float32)

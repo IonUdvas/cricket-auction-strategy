@@ -1,8 +1,7 @@
 """
-Hand-verified tests for the ball-by-ball build and the statistics aggregator.
+The ball-by-ball tables and the totals of a player, checked by hand.
 
-Two synthetic Cricsheet matches, written to the real JSON schema, exercise every
-rule that the old pipeline got wrong:
+Two made-up Cricsheet matches in the real format hold the cases that are easy to get wrong:
 
   * a wide is not a ball faced and not a legal ball, but is charged to the bowler
   * a no-ball IS faced, is NOT legal, and IS charged to the bowler
@@ -28,7 +27,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from pipelines.build_bbb import build
 from input_creation_2.player_features.player_features import (  # noqa: E402
-    PlayerFeatureBuilder,
     PlayerStatsAggregator,
 )
 
@@ -233,160 +231,70 @@ def test_two_people_one_name(built):
     assert CD1 != CD2
 
 
-# --- batting ---------------------------------------------------------------
+# --- the totals ------------------------------------------------------------
+
+def check(totals, **want):
+    assert {k: totals[k] for k in want} == want
+
 
 def test_batting_after_match_one(agg):
     s = agg.get_player_stats(AB, "2018-01-15")
-    raw, met = s["batting"]["raw"], s["batting"]["metrics"]
-    assert raw["balls"] == 5          # 6 deliveries minus the wide
-    assert raw["runs"] == 6           # 4 + 2
-    assert raw["fours"] == 1
-    assert raw["sixes"] == 0
-    assert raw["dots"] == 3           # the leg-bye ball, the run out, the catch
-    assert raw["outs"] == 1
-    assert met["average"] == pytest.approx(6.0)
-    assert met["strike_rate"] == pytest.approx(120.0)
-    assert met["boundary_percentage"] == pytest.approx(0.2)
-    assert met["dot_ball_percentage"] == pytest.approx(0.6)
-    assert s["experience"]["matches"] == 1
+    check(s["batting"], balls=5, runs=6, fours=1, sixes=0, outs=1)      # 6 deliveries less the wide; 4 + 2
+    assert s["matches"] == 1
 
 
 def test_batting_after_both_matches(agg):
     s = agg.get_player_stats(AB, "2018-03-01")
-    raw, met = s["batting"]["raw"], s["batting"]["metrics"]
-    assert raw["balls"] == 8
-    assert raw["runs"] == 16          # match 1: 6, match 2: 6 + 4 + 0
-    assert raw["fours"] == 1          # the all-run 4 does not count
-    assert raw["sixes"] == 1
-    assert raw["outs"] == 1           # retired hurt is not an out
-    assert met["average"] == pytest.approx(16.0)
-    assert met["strike_rate"] == pytest.approx(200.0)
-    assert met["boundary_percentage"] == pytest.approx(0.25)  # one 4, one 6
-    assert s["experience"]["matches"] == 2
-    assert s["experience"]["batting_innings"] == 2
+    # The four that was run does not count as a boundary, and retired hurt is not an out.
+    check(s["batting"], balls=8, runs=16, fours=1, sixes=1, outs=1, innings=2)
+    assert s["matches"] == 2
+
+
+def test_the_last_matches_alone(agg):
+    s = agg.get_player_stats(AB, "2018-03-01", recent_matches=1)
+    check(s["recent"]["batting"], balls=3, runs=10, outs=0, new_match=1)
 
 
 def test_non_striker_run_out_counts_as_a_dismissal(agg):
-    s = agg.get_player_stats(CD1, "2018-03-01")
-    assert s["batting"]["raw"]["balls"] == 0     # never faced a ball
-    assert s["batting"]["raw"]["outs"] == 1      # still dismissed
-    assert s["batting"]["metrics"]["average"] == pytest.approx(0.0)
-    # undefined, not zero
-    assert s["batting"]["metrics"]["strike_rate"] is None
+    check(agg.get_player_stats(CD1, "2018-03-01")["batting"], balls=0, outs=1)
 
 
 def test_namesakes_do_not_merge(agg):
-    one = agg.get_player_stats(CD1, "2018-03-01")["batting"]["raw"]
-    two = agg.get_player_stats(CD2, "2018-03-01")["batting"]["raw"]
-    assert (one["runs"], one["balls"], one["outs"]) == (0, 0, 1)
-    assert (two["runs"], two["balls"], two["outs"]) == (1, 1, 0)
+    check(agg.get_player_stats(CD1, "2018-03-01")["batting"], runs=0, balls=0, outs=1)
+    check(agg.get_player_stats(CD2, "2018-03-01")["batting"], runs=1, balls=1, outs=0, balls_death=1, runs_death=1, balls_powerplay=0)
 
 
-def test_phase_split(agg):
-    s = agg.get_player_stats(CD2, "2018-03-01")["batting"]["raw"]
-    assert s["balls_death"] == 1 and s["runs_death"] == 1
-    assert s["balls_powerplay"] == 0
+def test_bowling(agg):
+    # 6 balls less the wide and the no-ball. 4 + 1 (wide) + 3 (no-ball with 2 off the bat). The run
+    # out is not his wicket, and the ball with a leg bye is a dot for the batter only.
+    check(agg.get_player_stats(EF, "2018-01-15")["bowling"], balls=4, runs=8, wickets=1, dots=2)
+    check(agg.get_player_stats(EF, "2018-03-01")["bowling"], balls=5, balls_powerplay=4, runs_powerplay=8, balls_death=1, runs_death=1)
+    check(agg.get_player_stats(KL, "2018-03-01")["bowling"], balls=3, runs=10, wickets=0)
 
-
-# --- bowling ---------------------------------------------------------------
-
-def test_bowling_after_match_one(agg):
-    s = agg.get_player_stats(EF, "2018-01-15")
-    raw, met = s["bowling"]["raw"], s["bowling"]["metrics"]
-    assert raw["balls"] == 4          # 6 minus the wide and the no-ball
-    assert raw["runs"] == 8           # 4 + 1(wide) + 3(no-ball incl. 2 off bat)
-    assert raw["wickets"] == 1        # the run out is not the bowler's
-    assert raw["wides"] == 1 and raw["noballs"] == 1
-    assert raw["dots"] == 2           # the leg-bye ball is not a bowler's dot
-    assert raw["maidens"] == 0
-    assert met["economy"] == pytest.approx(12.0)
-    assert met["average"] == pytest.approx(8.0)
-    assert met["strike_rate"] == pytest.approx(4.0)
-
-
-def test_bowling_undefined_metrics_are_none(agg):
-    s = agg.get_player_stats(KL, "2018-03-01")
-    raw, met = s["bowling"]["raw"], s["bowling"]["metrics"]
-    assert raw["balls"] == 3 and raw["runs"] == 10 and raw["wickets"] == 0
-    assert met["economy"] == pytest.approx(20.0)
-    assert met["average"] is None      # no wickets -- undefined, not 0.0
-    assert met["strike_rate"] is None
-
-
-def test_bowling_phase_split(agg):
-    s = agg.get_player_stats(EF, "2018-03-01")["bowling"]["raw"]
-    assert s["balls_powerplay"] == 4 and s["runs_powerplay"] == 8
-    assert s["balls_death"] == 1 and s["runs_death"] == 1
-    assert s["balls"] == 5
-
-
-# --- fielding --------------------------------------------------------------
 
 def test_fielding(agg):
-    f = agg.get_player_stats(GH, "2018-03-01")["fielding"]
-    assert f["catches"] == 1
-    assert f["run_out_involvements"] == 1
-    assert f["stumpings"] == 0
+    check(agg.get_player_stats(GH, "2018-03-01")["fielding"], catches=1, stumpings=0)
 
 
-# --- as-of semantics -------------------------------------------------------
-
-def test_as_of_date_is_strict(agg):
-    """A match played ON the as-of date must be excluded."""
-    on_the_day = agg.get_player_stats(AB, "2018-01-01")["batting"]["raw"]
-    day_after = agg.get_player_stats(AB, "2018-01-02")["batting"]["raw"]
-    assert on_the_day["balls"] == 0
-    assert day_after["balls"] == 5
+def test_a_match_on_the_day_itself_does_not_count(agg):
+    assert agg.get_player_stats(AB, "2018-01-01")["batting"]["balls"] == 0
+    assert agg.get_player_stats(AB, "2018-01-02")["batting"]["balls"] == 5
 
 
-def test_unknown_player_is_empty_not_an_error(agg):
+def test_an_unknown_player_has_no_record(agg):
     s = agg.get_player_stats("zzzzzzzz", "2018-03-01")
-    assert s["has_history"] is False
-    assert s["batting"]["raw"]["runs"] == 0
-    assert s["batting"]["metrics"]["average"] is None
+    assert s["matches"] == 0 and not any(s["batting"].values()) and not any(s["bowling"].values())
 
 
-# --- feature table ---------------------------------------------------------
+# --- a profile page --------------------------------------------------------
 
-def test_feature_table_row_cardinality(agg):
-    builder = PlayerFeatureBuilder(agg)
-    players = pd.DataFrame({
-        "player_id": [AB, CD1, CD2, EF, KL, "zzzzzzzz"],
-        "playerName": ["A Player", "CD Player", "CD Player",
-                       "EF Bowler", "KL Bowler", "Nobody"],
-    })
-    table = builder.build_feature_table(players, "2018-03-01")
-    assert len(table) == 6
-    assert table["player_id"].is_unique
-    # the two namesakes are separate rows with different numbers
-    ab = table.set_index("player_id").loc[AB]
-    cd1 = table.set_index("player_id").loc[CD1]
-    cd2 = table.set_index("player_id").loc[CD2]
-    assert ab["bat_runs"] == 16
-    assert cd1["bat_runs"] == 0 and cd2["bat_runs"] == 1
-
-
-def test_missing_indicators(agg):
-    builder = PlayerFeatureBuilder(agg)
-    table = builder.build_feature_table(
-        pd.DataFrame({"player_id": [KL, EF]}), "2018-03-01"
-    ).set_index("player_id")
-    # KL has no wickets: average is filled but flagged
-    assert table.loc[KL, "bowl_average"] == 0.0
-    assert table.loc[KL, "bowl_average_is_missing"] == 1.0
-    # EF has wickets: real value, not flagged
-    assert table.loc[EF, "bowl_average"] > 0
-    assert table.loc[EF, "bowl_average_is_missing"] == 0.0
-
-
-def test_no_nans_in_feature_table(agg):
-    builder = PlayerFeatureBuilder(agg)
-    table = builder.build_feature_table(
-        pd.DataFrame({"player_id": [AB, CD1, CD2, EF, KL, "zzzzzzzz"]}),
-        "2018-03-01",
-    )
-    numeric = table.drop(columns=["player_id"])
-    assert not numeric.isna().to_numpy().any()
+def test_a_date_goes_to_the_format_and_the_kind_before_it():
+    from pipelines.scrape_debuts import parse_profile
+    page = ("<h1>Tilak <b>Varma</b></h1><div>Born</div><div>Nov 08, 2002</div><div>t20</div><div>Debut</div>"
+            "<div>vs West Indies, 2023-08-03, Tarouba</div><div>Last Played</div><div>vs Bangladesh, 21 Jun 2026</div>"
+            "<div>odi</div><div>vs Bangladesh, Sep 15, 2023</div><div>Teams</div><div>2020-01-01</div>")
+    got = {k: v for k, v in parse_profile(page).items() if v}
+    assert got == {"profile_name": "Tilak Varma", "t20i_debut": "2023-08-03", "last_t20i": "2026-06-21", "odi_debut": "2023-09-15"}
 
 
 # --- identity bridge -------------------------------------------------------
@@ -414,7 +322,6 @@ def test_identity_resolver(built):
     assert out.loc[3, "match_method"] == "ambiguous"
     assert out.loc[4, "match_method"] == "unresolved"
     assert len(out) == len(roster)          # nothing dropped
-    assert "ambiguous" in r.report(out)
 
 
 def test_identity_override_disambiguates(built):

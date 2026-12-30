@@ -17,18 +17,19 @@ the season's purse. How long to train is chosen on the earlier auctions, leaving
 one of them at a time. The errors it makes on those left-out
 auctions are the range of its forecast. A price is never below the base price.
 """
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 import torch
 
+from src.auction_model_report import range_error
+from src.auction_model_run import fold
 from src.training import normalise_prices, price_scale
 from valuation_model.models import build_mlp
 from valuation_model.scaling import BlockScaler
 
 HIDDEN, DROPOUT, RATE, SHRINK = 32, 0.1, 1e-3, 0.05        # SHRINK: penalty on the squared weights
 MOST, EVERY, RUNS = 800, 25, 5              # longest training in steps, how often to look, networks averaged
+THREADS = 4                                 # sums are split over the threads, so another number changes the last digits
 
 
 def inputs_of(frame):
@@ -98,7 +99,6 @@ def forecast(before, now, runs=RUNS):
     said = np.mean([_fit(x, y, s, (best + 1) * EVERY)(look)[:, 0].detach().numpy() for s in range(runs)], axis=0)
     base = test["base"].to_numpy()
     prices = np.maximum(np.exp(said[:, None] + errors) / test["scale"].to_numpy()[:, None], base[:, None])       # (players, errors)
-    from src.auction_model_report import range_error
     war = np.where(prices > base[:, None] * 1.0001, prices, np.nan)
     with np.errstate(all="ignore"):
         in_war = np.nanmedian(war, axis=1)
@@ -111,5 +111,9 @@ def forecast(before, now, runs=RUNS):
 
 def forecast_all(prep, years):
     """The held-out auctions in `years`, each from the ones before it."""
-    from src.auction_model_run import fold
-    return pd.concat([forecast(*fold(prep, year)[:2])[0] for year in years], ignore_index=True)
+    before = torch.get_num_threads()
+    torch.set_num_threads(THREADS)
+    try:
+        return pd.concat([forecast(*fold(prep, year)[:2])[0] for year in years], ignore_index=True)
+    finally:
+        torch.set_num_threads(before)

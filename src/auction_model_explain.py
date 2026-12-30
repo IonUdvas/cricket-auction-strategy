@@ -4,19 +4,17 @@ What moves a value, which teams think alike, and one player step by step.
 Everything here asks the trained value networks of src/auction_model_run.py again; nothing
 is fitted. Values are middles of log(value): a change of 0.10 is about 10% more money.
 """
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 import torch
 
 from src import auction_model
-from src.auction_model_run import fold, settings_for
+from src.auction_model_run import fold
 from src.training import normalise_prices, price_scale
 from valuation_model.models import ValuationModel
-from valuation_model.needs import OVERSEAS_LIMIT, TARGETS, _own_roles
-from valuation_model.lookahead import ROLES
-from valuation_model.scarcity import AUCTION, LEFT, TEAM, index_of
+from valuation_model.needs import TARGETS, own_roles, scarcity_of
+from valuation_model.scarcity import AUCTION, LEFT, TEAM
+from valuation_model.squads import OVERSEAS_LIMIT, ROLES
 from valuation_model.war_forecast import MIDDLE, SIGMA, TAU, kind_numbers, limits
 from valuation_model.war_push import bar_of, push_size, pushed
 
@@ -36,12 +34,11 @@ def group_of(column):
         return "Recent form"
     if column.startswith("ipl_"):
         return "IPL record"
-    if column in ("auction_order", "players_completed", "players_remaining"):
+    if column == "players_remaining":
         return "Stage of the auction"
-    if column.startswith(("focus_supply", "focus_demand", "focus_scarcity", "focus_n_", "focus_sub", "remaining_")) and column != "remaining_slots" \
-            or column.endswith(("_remaining", "_demand", "_scarcity")):
+    if column in AUCTION:
         return "Scarcity and demand"
-    if column.startswith("focus_team") or column.endswith(("_needed", "_bought", "_total", "_used")) or column == "remaining_slots":
+    if column in TEAM:
         return "The team's needs and squad"
     return "Career record"
 
@@ -49,16 +46,14 @@ def group_of(column):
 class Network:
     """The value network of one fit and the rows of its held-out auction."""
 
-    def __init__(self, fit, prep, change):
-        cfg = settings_for(change, fit["steps"])
-        rows = auction_model.labelled(fold(prep, fit["job"][0])[1], cfg["data"].get("silent_teams") or "sale_price")
+    def __init__(self, fit, prep, cfg):
+        rows = auction_model.labelled(fold(prep, fit["job"][0])[1])
         teams = fit["teams"].reset_index(drop=True)
         same = [rows[c].astype(str).tolist() == teams[c].astype(str).tolist() for c in ("playerId", "team")]
         if not all(same):
             raise ValueError("the fit and the prepared rows are not the same auction")
         for c in (*TEAM, *AUCTION, *LEFT):                       # the indices are worked out during the training
-            if c in teams:
-                rows[c] = teams[c].to_numpy(float)
+            rows[c] = teams[c].to_numpy(float)
         self.rows, self.teams, self.numbers, self.scalers = rows, teams, fit["numbers"], fit["scalers"]
         self.unit, self.roles = price_scale(rows), list(rows.attrs["role_columns"])
         self.team = prep[2].get_encoder("team").transform(rows["team"]).to_numpy()
@@ -86,11 +81,14 @@ class Network:
         return (mu, phi) if parts else mu + phi
 
 
-def networks(fits, prep, change, years):
-    """{(auction, seed): Network}, each checked against the values its own training saved."""
+def networks(fits, prep, cfg, years):
+    """
+    {(auction, seed): Network}, each checked against the values its own training saved. prep: the
+    table the fits were trained on, cfg: their settings (auction_model_run.settings_of).
+    """
     out = {}
     for job in sorted(j for j in fits if j[0] in years):
-        n = out[job] = Network(fits[job], prep, change)
+        n = out[job] = Network(fits[job], prep, cfg)
         gap = np.abs(n.value() - n.teams[MIDDLE].to_numpy(float)).max()
         if gap > 1e-3:
             raise ValueError(f"{job}: the rebuilt network gives other values than the trained one (up to {gap:.4f})")
@@ -144,37 +142,25 @@ def drivers(parts, nets):
     return pd.DataFrame(out).T.groupby(level=[0, 1]).mean().T.sort_index(axis=1, ascending=[False, True]).sort_values(("level", max(j[0] for j in parts)), ascending=False)
 
 
-def _changed(n, held=None, left=None, demand=None):
+def _changed(n, held=None, left=1.0, demand=None):
     """
     The rows with another squad, supply or demand in the roles of the player called, and every
-    input that follows from it. held: "none" or "full" of what the team wants in his roles.
+    index that follows from it. held: "none" or "full" of what the team wants in his roles.
     left: how many players still to come, as a multiple. demand: how many teams still need him.
     """
     rows = n.rows.copy()
     rows.attrs = dict(n.rows.attrs)
-    own = _own_roles(rows)[0]
-    get = lambda k: rows[[f"{r}_{k}" for r in ROLES]].to_numpy(float)
-    have, need, more, wanted = get("bought"), get("needed"), get("remaining"), get("demand")
+    own = own_roles(rows)
+    have, need, wanted = (rows[[f"{r}_{k}" for r in ROLES]].to_numpy(float) for k in ("bought", "needed", "demand"))
     if held is not None:
         have = np.where(own, 0.0 if held == "none" else np.maximum(TARGETS, 1.0), have)
         need = np.where(own, np.maximum(TARGETS - have, 0.0), need)
-    more = np.where(own, more * (1.0 if left is None else left), more)
     if demand is not None:
         wanted = np.where(own, float(demand), wanted)
-    lack = wanted / np.maximum(more, 1.0)
-    for j, r in enumerate(ROLES):
-        rows[f"{r}_bought"], rows[f"{r}_needed"], rows[f"{r}_remaining"], rows[f"{r}_demand"], rows[f"{r}_scarcity"] = have[:, j], need[:, j], more[:, j], wanted[:, j], lack[:, j]
-    mine = lambda a: np.where(own, a, np.nan)
-    for name, a in (("team_bought", have), ("team_needed", need), ("supply", more), ("demand", wanted), ("scarcity", lack)):
-        for how, f in (("min", np.nanmin), ("max", np.nanmax), ("mean", np.nanmean)):
-            if f"focus_{name}_{how}" in rows:
-                rows[f"focus_{name}_{how}"] = f(mine(a), axis=1)
-    rows["focus_team_wants_any"] = (np.where(own, need, 0) > 0).any(axis=1).astype(float)
-    rows["focus_substitutes_remaining"] = rows["focus_substitutes_remaining"] * (1.0 if left is None else left)
-    if "worth_scarcity" in rows:
-        ahead = np.where(own, rows[list(LEFT)].to_numpy(float) * (1.0 if left is None else left), 1.0)
-        rows["needed_total"], rows["worth_scarcity"] = need.sum(axis=1), index_of(wanted, ahead, own)
-    return rows
+    ahead = np.where(own, rows[list(LEFT)].to_numpy(float) * left, 1.0)
+    most = lambda a: np.where(own, a, -np.inf).max(axis=1)
+    return rows.assign(focus_team_bought_max=most(have), focus_team_needed_max=most(need), needed_total=need.sum(axis=1),
+                       focus_demand_max=most(wanted), worth_scarcity=scarcity_of(wanted, ahead, own))
 
 
 def directions(nets):
@@ -192,11 +178,10 @@ def directions(nets):
             return r
 
         def stage(share):
-            total = rows["players_completed"] + rows["players_remaining"]
-            return put(players_completed=share * total, players_remaining=(1 - share) * total, auction_order=share * total + 1)
+            return put(players_remaining=(1 - share) * (rows["players_completed"] + rows["players_remaining"]))
 
         def abroad_held(k):
-            return put(overseas_bought=float(k), **({"overseas_used": abroad * k / OVERSEAS_LIMIT} if "overseas_used" in rows else {}))
+            return put(overseas_used=abroad * k / OVERSEAS_LIMIT)
 
         def money(column, lakh):
             return put(**{column: float(lakh), f"{column}_is_missing": 0.0})
@@ -206,7 +191,7 @@ def directions(nets):
                  ("Seven teams still need his role, against three", _changed(n, demand=3), _changed(n, demand=7), 1, None),
                  ("Seven overseas players held, against two: overseas player", abroad_held(2), abroad_held(7), -1, abroad),
                  ("Seven overseas players held, against two: Indian player", abroad_held(2), abroad_held(7), 0, ~abroad),
-                 ("Ten places left, against three", put(remaining_slots=3.0, players_bought=22.0), put(remaining_slots=10.0, players_bought=15.0), 0, None),
+                 ("Ten places left, against three", put(remaining_slots=3.0), put(remaining_slots=10.0), 0, None),
                  ("Late in the auction (90% over), against early (10%)", stage(0.1), stage(0.9), 0, None),
                  ("Base price 2 crore, against 50 lakh", money("ctx_basePrice", 50), money("ctx_basePrice", 200), 1, None),
                  ("Last salary 10 crore, against 50 lakh", money("last_salary", 50), money("last_salary", 1000), 1, None),
@@ -297,7 +282,7 @@ def steps(fits, parts, nets, teams, year, player, top=3):
                 continue
             base, value = float(row["basePrice"].iloc[0]), float(row[MIDDLE].iloc[0])
             y, room = limits(row, base, np.zeros(1), np.zeros((1, 1)))
-            k, bar = kind_numbers(n.numbers, year, (2018, 2022, 2025)), bar_of(base, float(row["done"].iloc[0]), n.numbers["bar"])
+            k, bar = kind_numbers(n.numbers, year), bar_of(base, float(row["done"].iloc[0]), n.numbers["bar"])
             mine = teams[(teams["auction_year"] == year) & (teams["playerName"] == player)]
             hands = max(2.0, mine["chance_hand"].sum())
             after = float(pushed(y, room, push_size(hands - 1.0, k["a"], k["b"], k["c"]), bar)[0, 0]) if y[0, 0] >= bar else y[0, 0]

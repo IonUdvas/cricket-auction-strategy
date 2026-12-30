@@ -200,10 +200,9 @@ def test_real_archetype_table_builds():
     # Skipping is the correct outcome everywhere else; the pure-logic tests
     # above cover the tagging rules without needing the table.
     import data_sources as ds
-    path = ds.archetypes_path(required=False)
+    path = ds.find_file("player_archetypes.csv", required=False)
     if not path:
-        pytest.skip("player_archetypes.csv not reachable "
-                    "(attach the inputs dataset or set CRICKET_DATA_DIR)")
+        pytest.skip("the inputs dataset is not here")
     tags = A.build_archetype_tags(pd.read_csv(path))
     assert len(tags) > 700
     # Every player lands in at least one bucket.

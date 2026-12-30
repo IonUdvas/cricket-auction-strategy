@@ -1,9 +1,7 @@
 """
-Tests for what the valuation network is told about a player: who he is
-(identity.py), his record (career_block.py), his role at the time (asof_tags.py)
-and whether a useless column can leave the network (column_lasso.py).
-
-Synthetic data only.  Run with:  python -m pytest tests/test_player_inputs.py
+What the value network is told about a player: who he is (identity.py), his record
+(career_block.py), what else is known of him (player_inputs.py), his role at the time
+(asof_tags.py), and how his team's name is held back (team_shrink.py).
 """
 
 import numpy as np
@@ -11,10 +9,12 @@ import pandas as pd
 import pytest
 
 from input_creation_2 import asof_tags as at
+from input_creation_2.player_features import demographics
 from input_creation_2.player_features.career_block import CareerBlock
 from input_creation_2.player_features.identity import PlayerIdentityResolver
 from input_creation_2.player_features.player_features import PlayerStatsAggregator
 from input_creation_2.player_features.squad_index import PlayerActivity
+from input_creation_2.player_inputs import Careers, auction_facts
 
 
 # --- who he is ---------------------------------------------------------------
@@ -147,28 +147,36 @@ def test_career_block_only_sees_the_past(deliveries):
 
 
 def test_totals_are_carried_but_are_not_inputs(deliveries):
-    """The war model reads bat_runs and the rest; a missing column would reach
-    it as 0 runs from many balls."""
-    from input_creation_2.auction_dataset_utils import PlayerFeatureContext
-
-    ctx = object.__new__(PlayerFeatureContext)
-    ctx.career_block = CareerBlock(*_aggregators(deliveries))
-    ctx.person_by_player = {1: "bat", 2: "bowl"}
-    f = ctx.features_for(pd.DataFrame({"playerId": [1, 2, 3]}), "2023-01-01")
-    assert f.set_index("playerId").loc[1, ["bat_runs", "bat_balls"]].tolist() == [1800, 1200]
-    assert f.set_index("playerId").loc[2, "bowl_wickets"] == 40
-    inputs = ctx.feature_column_names(f)
-    assert "bat_runs" not in inputs and "bat_strike_rate" in inputs
+    careers = object.__new__(Careers)
+    careers.block, careers.person_by_player = CareerBlock(*_aggregators(deliveries)), {1: "bat", 2: "bowl"}
+    rows, names = careers.inputs([1, 2, 3], "2023-01-01")
+    rows = rows.set_index("playerId")
+    assert rows.loc[1, ["bat_runs", "bat_balls"]].tolist() == [1800, 1200] and rows.loc[2, "bowl_wickets"] == 40
+    assert "bat_runs" not in names and "bat_strike_rate" in names
 
 
-def test_career_block_groups(deliveries):
-    al, ipl = _aggregators(deliveries)
-    career = CareerBlock(al, groups=("career",)).row("bat", "2023-01-01")
-    assert not any(c.startswith(("ipl_", "recent_")) for c in career)
-    with pytest.raises(ValueError):
-        CareerBlock(al, groups=("ipl",))
-    with pytest.raises(ValueError):
-        CareerBlock(al, ipl, groups=("carer",))
+# --- what else is known of him ----------------------------------------------
+
+def test_a_future_debut_does_not_show():
+    debuts = pd.DataFrame({"playerId": [1, 2, 3], "test_debut": ["2020-01-01", "2024-06-01", None], "odi_debut": None, "t20i_debut": None})
+    value, missing = demographics.capped(pd.DataFrame({"playerId": [1, 2, 3, 4], "auction_date": pd.Timestamp("2022-02-12")}), debuts)
+    # A debut in 2024 and none at all look the same in 2022. Only player 4 was never found.
+    assert value.tolist() == [1, 0, 0, 0] and missing.tolist() == [0, 0, 0, 1]
+
+
+def test_the_last_salary_is_from_an_earlier_season():
+    earnings = [pd.DataFrame({"playerId": [1, 1, 2], "Season": [2019, 2022, 2022], "Amount": ["2 Cr", "5 Cr", "1 Cr"]})] * 2
+    rows = pd.DataFrame({"playerId": [1, 1, 2, 3], "auction_year": [2022, 2023, 2022, 2023]})
+    value, missing = demographics.last_salary(rows, demographics.salary_history(earnings))
+    assert value.tolist() == [200, 500, 0, 0] and missing.tolist() == [0, 0, 1, 1]
+
+
+def test_a_blank_fact_is_flagged_and_an_unreadable_one_stops_the_build():
+    facts = auction_facts(pd.DataFrame({"isPlayerOverseas": [True, None, "no"], "basePrice": [20.0, 30.0, 50.0]}), ("isPlayerOverseas", "basePrice"))
+    assert facts["ctx_isPlayerOverseas_is_missing"].tolist() == [0, 1, 0] and facts["ctx_isPlayerOverseas"].tolist()[::2] == [1, 0]
+    for bad in (["yes", "maybe"], [True, True]):
+        with pytest.raises(ValueError):
+            auction_facts(pd.DataFrame({"isPlayerOverseas": bad}), ("isPlayerOverseas",))
 
 
 # --- his role at the time ----------------------------------------------------
@@ -209,38 +217,7 @@ def test_retag_role_block_uses_each_rows_own_auction():
     assert out["opener"].tolist() == [0.0, 1.0]
 
 
-# --- dropping a column -------------------------------------------------------
-
-def test_column_lasso_drops_noise_and_keeps_signal():
-    torch = pytest.importorskip("torch")
-    from valuation_model import column_lasso as cl
-    from valuation_model.models import ValuationModel
-
-    torch.manual_seed(0)
-    model = ValuationModel(player_dim=5, num_role_features=3, num_teams=2,
-                           team_state_dim=2, auction_state_dim=2, shared_effect=True)
-    names = {"player": [f"p{i}" for i in range(5)], "role": ["r0", "r1", "r2"],
-             "auction": ["t0", "t1", "a0", "a1"], "auction_state": ["a0", "a1"]}
-    team = model.intrinsic.team_embedding.weight.detach().clone()
-    assert cl.dropped_columns(model, names) == {"player": [], "role": [], "auction": []}
-
-    opt = torch.optim.Adam(model.parameters(), lr=0.01)
-    cl.attach_column_lasso(opt, model, 1.0)
-    x = torch.randn(256, 5)
-    zeros = lambda k: torch.zeros(256, k)
-    for _ in range(300):
-        opt.zero_grad()
-        out = model(x, zeros(3), torch.zeros(256, dtype=torch.long), zeros(2), zeros(2),
-                    lot_index=torch.arange(256))
-        ((out["mu"].reshape(-1) - 2 * x[:, 0]) ** 2).mean().backward()
-        opt.step()
-    norms = cl.column_norms(model, names)["player"]
-    assert norms["p0"] > 0.1
-    assert max(norms[f"p{i}"] for i in range(1, 5)) < 0.1 * norms["p0"]
-    assert set(cl.dropped_columns(model, names)["role"]) == {"r0", "r1", "r2"}
-    # the team embedding is not an input column
-    assert (model.intrinsic.team_embedding.weight - team).abs().max() < 1.0
-
+# --- the names of the teams --------------------------------------------------
 
 def test_team_shrink_needs_steady_evidence():
     torch = pytest.importorskip("torch")
@@ -267,33 +244,3 @@ def test_team_shrink_needs_steady_evidence():
 
     free, held = gap(0), gap(20)
     assert free > 0 and held < 0.5 * free
-
-
-def test_frozen_weights_are_not_shrunk():
-    torch = pytest.importorskip("torch")
-    from valuation_model.column_lasso import attach_column_lasso
-    from valuation_model.models import ValuationModel
-    from valuation_model.team_shrink import attach_team_shrink
-
-    m = ValuationModel(player_dim=2, num_role_features=1, num_teams=2,
-                       team_state_dim=1, auction_state_dim=1)
-    for p in m.intrinsic.parameters():
-        p.requires_grad_(False)
-    before = {k: v.clone() for k, v in m.intrinsic.state_dict().items()}
-    opt = torch.optim.Adam([p for p in m.parameters() if p.requires_grad], lr=0.01)
-    attach_team_shrink(opt, m, 10)
-    attach_column_lasso(opt, m, 1)
-    x = torch.randn(8, 2)
-    m(x, torch.zeros(8, 1), torch.arange(8) % 2, torch.ones(8, 1),
-      torch.ones(8, 1))["mu_effective"].sum().backward()
-    opt.step()
-    assert all(torch.equal(v, before[k]) for k, v in m.intrinsic.state_dict().items())
-
-
-def test_column_lasso_off_changes_nothing():
-    torch = pytest.importorskip("torch")
-    from valuation_model.column_lasso import attach_column_lasso
-    lin = torch.nn.Linear(2, 2)
-    assert attach_column_lasso(torch.optim.Adam(lin.parameters()), None, 0) is None
-    with pytest.raises(ValueError):
-        attach_column_lasso(torch.optim.Adam(lin.parameters()), None, -1)

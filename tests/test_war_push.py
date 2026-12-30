@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 import torch
 
-from valuation_model.losses import SharedEffectIntervalLoss
+from valuation_model.losses import SharedEffectLikelihood
 from input_creation_2.bid_increments import bids, nearest_bid, validate_increment_table
 from valuation_model.war_forecast import FINAL, LIMIT, MIDDLE, PRICE, SIGMA, TAU, WORTH, believe, distributions, forecast, learn_bar, match_hands, pool, table
 from valuation_model.war_push import (BAR, COLUMNS, POINTS, WarPushLoss, bar_of, label_rows, play, push_size, pushed, raise_hands,
@@ -71,41 +71,41 @@ def test_the_plan_share_is_learned_from_the_bids_as_they_stand():
     f = pd.DataFrame({"auction_year": 2024, "auction_order": [1, 1, 2, 2], "basePrice": 100.0, "auctionPrice": [100.0, 100.0, 400.0, 400.0],
                       "observation_type": ["right", "left", "right", "interval"], "lower": [100.0, 1.0, 400.0, 110.0], "upper": [900.0, 110.0, 900.0, 420.0],
                       "players_completed": 1, "players_remaining": 1, "war_mega": 0.0})
-    f.attrs["team_state_columns"] = ["term_gap"]
+    f.attrs["team_state_columns"] = ["remaining_slots"]
     ruled = label_rows(label_rows(f), {"p": 0.9, "g": 0.0, "h": 0.0})
     back = as_they_stand(ruled)
     assert ruled["upper"].tolist()[1] > 110.0 and ruled["lower"].tolist()[3] > 110.0         # the war rule is in these
     assert back[["lower", "upper"]].equals(f[["lower", "upper"]]) and back.attrs == f.attrs   # and not in these
 
 
-def args(hands, seed=0):
-    rng = np.random.default_rng(seed)
-    n = 12
-    lower, kind = np.full(n, 0.01), np.array(["left"] * n, object)
-    upper = np.full(n, 420.0)
-    lower[[0, 4, 8]], upper[[0, 4, 8]], kind[[0, 4, 8]] = 400.0, 2000.0, "right"
-    lower[[1, 5]], upper[[1, 5]], kind[[1, 5]] = 380.0, 420.0, "interval"
+def three_players(hands, seed=0):
+    rng, n = np.random.default_rng(seed), 12
+    lower, upper = np.full(n, 0.01), np.full(n, 420.0)
+    lower[[0, 4, 8]], upper[[0, 4, 8]] = 400.0, 2000.0          # the buyers
+    lower[[1, 5]] = 380.0                                       # outbid
     war = np.zeros((n, len(COLUMNS)))
     war[:, 0], war[:, 1], war[:, 2], war[:, 3] = 100.0, bar_of(100.0), np.log(20.0), hands
     t = lambda v: torch.tensor(np.asarray(v, float))
     return dict(mu=t(np.log(250) + rng.normal(size=n)), sigma=t(np.full(n, 0.7)), tau=t(np.full(n, 0.6)), lower_bid=t(lower),
-                upper_bid=t(upper), lot_index=torch.arange(3).repeat_interleave(4), observation_type=kind.tolist()), t(war)
+                upper_bid=t(upper), lot_index=torch.arange(3).repeat_interleave(4)), t(war)
 
 
-def test_without_a_war_it_is_the_old_likelihood():
-    a, war = args(0)
-    kw = dict(num_nodes=32, quadrature="bracketed")
-    assert float(WarPushLoss(**kw)(**a, war=war)["loss"]) == pytest.approx(float(SharedEffectIntervalLoss(**kw)(**a)["loss"]), abs=1e-6)
+def without_wars(a):
+    return -float(SharedEffectLikelihood().lot_log_likelihood(**a).sum()) / len(a["mu"])
+
+
+def test_without_a_war_bids_are_values():
+    a, war = three_players(0)
+    assert float(WarPushLoss()(**a, war=war)) == pytest.approx(without_wars(a), abs=1e-6)
 
 
 def test_war_bids_are_read_before_the_push():
-    a, war = args(3)
-    kw = dict(num_nodes=32, quadrature="bracketed")
-    got = float(WarPushLoss(learn_push=False, start={"a": 0.0, "b": 1.0, "c": {"mini": 1.5, "mega": 0}}, **kw)(**a, war=war)["loss"])
+    a, war = three_players(3)
+    got = float(WarPushLoss(learn_push=False, start={"a": 0.0, "b": 1.0, "c": {"mini": 1.5, "mega": 0}})(**a, war=war))
     back = lambda v: 100 * np.exp(unpushed(np.log(v.numpy() / 100), np.log(20.0), 1.0, bar_of(100.0)))
     b = dict(a, lower_bid=torch.tensor(np.where(a["lower_bid"] < 1, 0.01, back(a["lower_bid"]))),
-             upper_bid=torch.tensor(np.where(np.array(a["observation_type"]) == "right", 2000.0, back(a["upper_bid"]))))
-    assert got == pytest.approx(float(SharedEffectIntervalLoss(**kw)(**b)["loss"]), abs=1e-6)
+             upper_bid=torch.tensor(np.where(a["upper_bid"] == 2000, 2000.0, back(a["upper_bid"]))))      # the most he can pay stays
+    assert got == pytest.approx(without_wars(b), abs=1e-6)
 
 
 def auctions(L=1800, K=8, a=0.0, b=1.0, c=2.0, f=0.5, keen=4.0, seed=0):
@@ -124,17 +124,17 @@ def auctions(L=1800, K=8, a=0.0, b=1.0, c=2.0, f=0.5, keen=4.0, seed=0):
     top = np.where(fights, pushed(np.clip(y, 1e-6, None), room, push_size(np.maximum(n, 2) - 1.0, a, b, c)[:, None], bar), y)
     price = np.sort(np.where(fights, top, -np.inf), 1)[:, -2]
     winner = np.where(war, np.where(fights, top, -np.inf).argmax(1), y.argmax(1))
-    lo, up, kind = np.full((L, K), 1e-4), np.ones((L, K)), np.full((L, K), "left", object)
+    lo, up = np.full((L, K), 1e-4), np.ones((L, K))
     for i in range(L):
         if war[i]:
             up[i] = np.exp(price[i]) * 1.03
             for j in np.flatnonzero(hands[i]):
-                lo[i, j], up[i, j], kind[i, j] = np.exp(min(top[i, j], price[i])) * 0.97, np.exp(min(top[i, j], price[i])) * 1.03, "interval"
+                lo[i, j], up[i, j] = np.exp(min(top[i, j], price[i])) * 0.97, np.exp(min(top[i, j], price[i])) * 1.03
         elif y[i].max() >= 0:
             up[i] = np.exp(bar)
         if war[i] or y[i].max() >= 0:
             j = winner[i]
-            lo[i, j], up[i, j], kind[i, j] = (np.exp(price[i]) if war[i] else 1.0), np.exp(room[i, j]), "right"
+            lo[i, j], up[i, j] = (np.exp(price[i]) if war[i] else 1.0), np.exp(room[i, j])
         if war[i]:
             lo[i, hands[i]] = np.maximum(lo[i, hands[i]], np.exp(bar))
     t = lambda v: torch.tensor(np.asarray(v, float).reshape(-1))
@@ -142,22 +142,20 @@ def auctions(L=1800, K=8, a=0.0, b=1.0, c=2.0, f=0.5, keen=4.0, seed=0):
     columns = np.concatenate([np.stack([np.ones((L, K)), np.full((L, K), bar), room, np.where(war, np.maximum(n, 2), 0)[:, None].repeat(K, 1),
                                         np.zeros((L, K))], 2), rule], 2).reshape(L * K, -1)
     return dict(mu=t(mu), sigma=t(np.full((L, K), sigma)), tau=t(np.full((L, K), tau)), lower_bid=t(lo), upper_bid=t(up),
-                lot_index=torch.arange(L).repeat_interleave(K), observation_type=kind.reshape(-1).tolist(), war=torch.tensor(columns))
+                lot_index=torch.arange(L).repeat_interleave(K), war=torch.tensor(columns))
 
 
 @pytest.mark.parametrize("a,b,c,f", [(0.0, 1.0, 2.0, 0.5), (0.5, 3.0, 3.0, 0.2)])
 def test_training_finds_the_numbers_that_made_the_bids(a, b, c, f):
     data = auctions(a=a, b=b, c=c, f=f)
-    loss = WarPushLoss(start={"a": 0.3, "b": 2.0, "c": {"mini": 1.0, "mega": 1.0}, "f": {"mini": 0.4, "mega": 0.4}}, learn_f=True,
-                       num_nodes=24, quadrature="bracketed")
+    loss = WarPushLoss(start={"a": 0.3, "b": 2.0, "c": {"mini": 1.0, "mega": 1.0}, "f": {"mini": 0.4, "mega": 0.4}}, learn_f=True, num_nodes=24)
     best = torch.optim.LBFGS([p for p in loss.parameters() if p.requires_grad], lr=0.5, max_iter=40, line_search_fn="strong_wolfe")
 
     def closure():
-        best.zero_grad(); value = loss(**data)["loss"]; value.backward()
+        best.zero_grad(); value = loss(**data); value.backward()
         return value
     best.step(closure)
     got = loss.numbers()
-    print(got)
     for rivals in (1.0, 2.0):                 # wars with more hands than three are few when keener teams speak first
         assert push_size(rivals, got["a"], got["b"], got["c"]["mini"]) == pytest.approx(push_size(rivals, a, b, c), abs=0.25)
     assert got["f"]["mini"] == pytest.approx(f, abs=0.1)
@@ -180,7 +178,7 @@ NUMBERS = {"a": 0.0, "b": 1.0, "c": {"mini": 1.5, "mega": 0.5}, "f": {"mini": 0,
 def test_a_forecast_adds_up():
     f = lots()
     f.loc[f["auction_order"] == 0, PRICE + WORTH] = np.nan                                           # nobody can bid: not in the forecast
-    teams, samples = forecast(f, NUMBERS, draws=300)
+    teams, samples = forecast(f, NUMBERS, None, draws=300)
     players = table(samples)
     assert len(players) == 299 and len(teams) == 299 * 6
     np.testing.assert_allclose(teams.groupby("auction_order")["chance_buys"].sum(), players["chance_sold"], atol=1e-9)
@@ -193,16 +191,16 @@ def test_a_forecast_adds_up():
         assert (np.diff(reach, axis=1) <= 1e-9).all()                                                # the higher the price, the fewer reach it
         np.testing.assert_allclose(reach[:, 0], teams["wants_him"])
     assert (teams[FINAL].to_numpy() >= teams[LIMIT].to_numpy() - 1e-9).all()                         # the push only raises a bid
-    louder = table(forecast(f, {**NUMBERS, "c": {"mini": 3.0, "mega": 0.5}}, draws=300)[1])
+    louder = table(forecast(f, {**NUMBERS, "c": {"mini": 3.0, "mega": 0.5}}, None, draws=300)[1])
     np.testing.assert_allclose(louder["chance_war"], players["chance_war"])                          # the push never makes or ends a war
     assert (louder["expected"] >= players["expected"] - 1e-9).all()
-    both = pool([(teams, samples), forecast(f, NUMBERS, draws=300, seed=1)])
+    both = pool([(teams, samples), forecast(f, NUMBERS, None, draws=300, seed=1)])
     assert both[1][(2024, 5)][1].shape == (600,) and np.abs(both[0]["chance_buys"] - teams["chance_buys"]).max() < 0.15
 
 
 def test_each_team_gets_one_normal():
     f = lots(L=60)
-    d = distributions(forecast(f, NUMBERS, draws=20000)[0])
+    d = distributions(forecast(f, NUMBERS, None, draws=20000)[0])
     np.testing.assert_allclose(d["value_middle"], f[MIDDLE])
     np.testing.assert_allclose(d["value_spread"], np.hypot(0.5, 0.6))
     wanted = f[MIDDLE].to_numpy() > np.log(50)                                                       # here a limit is the value itself, so its normal is known
@@ -212,9 +210,9 @@ def test_each_team_gets_one_normal():
     keen = f[MIDDLE].to_numpy() > np.log(100)
     assert (d["final_middle"][keen] > d["limit_middle"][keen]).all()                                 # the push raises the bids of a team that wants him
     louder = f.assign(**{MIDDLE: f[MIDDLE] + 1})
-    both = distributions(pool([forecast(x, NUMBERS, draws=500) for x in (f, louder)])[0])            # two models that disagree by 1: the spread holds it
+    both = distributions(pool([forecast(x, NUMBERS, None, draws=500) for x in (f, louder)])[0])            # two models that disagree by 1: the spread holds it
     np.testing.assert_allclose(both["value_middle"], f[MIDDLE] + 0.5)
-    high = distributions(forecast(f, NUMBERS, draws=2000, mocks={(2024, k): 5000.0 for k in range(60)}, miss=0.5)[0])
+    high = distributions(forecast(f, NUMBERS, None, draws=2000, mocks={(2024, k): 5000.0 for k in range(60)}, miss=0.5)[0])
     assert (high["value_middle"] > d["value_middle"]).mean() > 0.95 and (high["value_spread"] < d["value_spread"]).mean() > 0.95   # a dear mock raises the values and narrows them
     np.testing.assert_allclose(both["value_spread"], np.sqrt(0.5 ** 2 + 0.6 ** 2 + 0.25))
 
@@ -227,7 +225,7 @@ def test_a_mock_price_is_weighed_by_bayes_rule():
     assert kept.mean() == pytest.approx((2.0 / 0.6 ** 2 + 3.0 / 0.8 ** 2) / precision, abs=0.01)
     assert kept.std() == pytest.approx(precision ** -0.5, abs=0.01)
     f = lots()
-    plain, told = (table(forecast(f, NUMBERS, draws=300, mocks=m, miss=0.5)[1]) for m in (None, {(2024, 3): 2000.0}))
+    plain, told = (table(forecast(f, NUMBERS, None, draws=300, mocks=m, miss=0.5)[1]) for m in (None, {(2024, 3): 2000.0}))
     assert told["expected"][3] > plain["expected"][3] and told["chance_sold"][3] >= plain["chance_sold"][3]
     assert (told["expected"].drop(3) == plain["expected"].drop(3)).all()
 
@@ -240,7 +238,7 @@ def test_hands_and_bar_are_learned():
     f[PRICE] = f["basePrice"].to_numpy()[:, None] * (f[PRICE].to_numpy() / 50)
     f[WORTH] = f[PRICE].to_numpy()
     made = {**NUMBERS, "bar": {"p": 0.4, "g": 0.75, "h": 1.0}}
-    samples = forecast(f, made, draws=1, seed=7)[1]                                                  # one auction of every player
+    samples = forecast(f, made, None, draws=1, seed=7)[1]                                                  # one auction of every player
     y, hands = (np.repeat([v[j][0] for v in samples.values()], 6) for j in (1, 2))
     got = learn_bar(f, ~np.isnan(y), hands > 0)
     base, done = np.array([20.0, 50.0, 200.0]), np.array([0.2, 0.5, 0.8])
@@ -260,7 +258,7 @@ def test_a_price_goes_to_the_nearest_bid():
 
 def test_bid_steps_move_the_prices_and_nothing_else():
     f = lots()
-    (t, between), (u, stepped) = (forecast(f, NUMBERS, draws=300, increments=i) for i in (None, STEPS_OF_2024))
+    (t, between), (u, stepped) = (forecast(f, NUMBERS, i, draws=300) for i in (None, STEPS_OF_2024))
     a, b = table(between), table(stepped)
     legal = bids(STEPS_OF_2024, 2024, 50, 4000)
     for c in ("typical", "low", "high"):

@@ -1,5 +1,5 @@
 """
-Performance tags as they stood at each auction (data.archetype_tags: as_of).
+The roles of a player as they stood at each auction.
 
 player_archetypes.csv says who is an opener, a finisher, a death bowler and so
 on, but it is one table built from everything known today.  Used for the 2018
@@ -19,8 +19,6 @@ not say who bowls what (`spin_hitting_specialist`, `pace_hitting_specialist`),
 and the counts `n_tags`, `n_performance_tags` and `has_bbb_record` are dropped:
 they grow with the length of the career that followed.
 """
-
-from __future__ import annotations
 
 import numpy as np
 import pandas as pd

@@ -4,18 +4,17 @@ src/auction_model_run.py. A forecast is a pair (players, teams): one row per pla
 with chances and prices (lakh), and one per player and team with that team's
 chance to raise a hand and to buy.
 """
-from __future__ import annotations
-
 import pickle
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from input_creation_2.seasons import MEGA_AUCTIONS as MEGA
+from valuation_model.mock_prices import attach_mock_prices, load_mock_prices
 from valuation_model.war_forecast import SIGMA, TAU, distributions, forecast, mock_miss, pool, table
 from valuation_model.war_push import push_size
 
-MEGA = (2018, 2022, 2025)
 KEY = ["auction_year", "auction_order"]
 
 
@@ -38,12 +37,12 @@ def real_of(teams):
     return r
 
 
-def forecast_all(fits, years, mocks=None, draws=1000, keep=None, increments=None):
+def forecast_all(fits, years, *, increments, mocks=None, draws=1000, keep=None):
     """
     (players, teams) of every auction in `years`, the training runs (seeds) put
-    together with the same weight. mocks: {(year, lot): mock price in lakh};
-    how far to trust them is learned from the auctions before. increments: the bid steps of every
-    auction; every price is then moved to the nearest bid. keep: a dict that gets the
+    together with the same weight. increments: the bid steps of every auction
+    (bid_increments.load_increment_table); every price is moved to the nearest bid.
+    mocks: {(year, lot): mock price in lakh}; how far to trust them is learned from the auctions before. keep: a dict that gets the
     simulated auctions themselves, {(year, lot): (base price, log(price / base price) or nan, hands)}.
     """
     players, teams, seen = [], [], []
@@ -55,7 +54,7 @@ def forecast_all(fits, years, mocks=None, draws=1000, keep=None, increments=None
         if mocks and seen:
             past = pd.concat(seen)
             miss = mock_miss([mocks.get(k, np.nan) for k in zip(past["auction_year"], past["auction_order"])], past["paid"].fillna(past["base"]))
-        t, samples = pool([forecast(f["teams"], f["numbers"], MEGA, draws, seed=n, mocks=mocks, miss=miss, increments=increments) for n, f in enumerate(runs)])
+        t, samples = pool([forecast(f["teams"], f["numbers"], increments, draws, seed=n, mocks=mocks, miss=miss) for n, f in enumerate(runs)])
         real = real_of(runs[0]["teams"])
         if keep is not None:
             keep.update(samples)
@@ -140,7 +139,6 @@ def follow_mocks(p, mock_list, years=(2026, 2027)):
     sold if any mock sold him, at the geometric mean of his mock prices; every other player of
     the auction is unsold in the mocks, and where he was really sold his base price stands in.
     """
-    from valuation_model.mock_prices import attach_mock_prices, load_mock_prices
     q = p[p["auction_year"].isin(years)].reset_index(drop=True)
     mock = attach_mock_prices(q[["auction_year", "player"]], load_mock_prices(mock_list), name="player")["mock_price"].to_numpy(float)
     base, sold = q["base"].to_numpy(float), np.isfinite(mock)

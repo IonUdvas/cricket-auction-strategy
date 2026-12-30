@@ -24,7 +24,7 @@ which buying and passing are worth the same,
 
 W is a network, learned by policy iteration: play many auctions with the
 policy W implies, regress W on the totals obtained, repeat. The other
-teams' bids are drawn from a network fitted to real bids, with purses,
+teams bid by the same values and the same war rule, with purses,
 slots and squads running down as they buy and phi following their squads
 (simulate_rivals).
 
@@ -33,13 +33,9 @@ price is unique and v(c) = W(s) - W(after buying at c), the value
 behind a bid, increases with the bid.
 
 Money is in units of 1% of the season's purse throughout. A unit left at
-the end is worth `money_weight`. Bids identify values only up to scale, so
-the caller sets it to make the average value behind a bid equal the bid
-(src/rl_double_training.py). Nothing here reads an outcome of the edition
-it plays.
+the end is worth `money_weight` (alpha). Nothing here reads an outcome of the
+edition it plays.
 """
-
-from __future__ import annotations
 
 import numpy as np
 import torch
@@ -58,30 +54,24 @@ class Game:
 
     base (L,), roles (L, R) 0/1, overseas (L,) bool
     mu, sigma (L, K) and tau (L,): log value of each player to each team
-    price_mu, price_sigma, price_tau: the same for how far teams bid
     start: dict of (K,) arrays purse, slots, overseas, short, (K, R) deficit
         and (K, H) held, the players of each role and kind in the squad
-    needs, price_needs: valuation_model.needs.NeedsEffect, log phi to add to
-        mu and price_mu at a given squad; None adds nothing
+    needs: valuation_model.needs.NeedsEffect, log phi to add to mu at a given
+        squad; None adds nothing
+    war: a, b, c, keen and bar (L,) of valuation_model/war_push.py; None: no wars
     """
 
-    def __init__(self, base, roles, overseas, mu, sigma, tau, price_mu, price_sigma,
-                 price_tau, start, reserve, needs=None, price_needs=None):
+    def __init__(self, base, roles, overseas, mu, sigma, tau, start, reserve, needs=None, war=None):
         self.base = np.asarray(base, float)
         self.roles = np.asarray(roles, float)
         self.overseas = np.asarray(overseas, float)
         self._outlook = None
         L, R = self.roles.shape
-        self.gives = (price_needs or needs).gives if (price_needs or needs) else np.zeros((L, R + 4))
+        self.gives = needs.gives if needs else np.zeros((L, R + 4))
         self.start = {"held": np.zeros((np.shape(mu)[1], self.gives.shape[1])), **start}
-        self.reserve, self.price_needs = float(reserve), price_needs
-        self.price = tuple(np.asarray(a, float) for a in (price_mu, price_sigma, price_tau))
-        self.expected = self.price[0]       # simulate_rivals: the mean log bid of each team
-        self.set_values(mu, sigma, tau, needs)
-
-    def set_values(self, mu, sigma, tau, needs=None):
+        self.reserve, self.needs, self.war = float(reserve), needs, war
         self.mu, self.sigma, self.tau = (np.asarray(a, float) for a in (mu, sigma, tau))
-        self.needs = needs
+        self.expected = self.mu             # simulate_rivals: the mean log value of each team
 
     @property
     def shape(self):
@@ -115,15 +105,13 @@ class Game:
 
 def simulate_rivals(game, paths=200, seed=0):
     """
-    `paths` whole auctions in which every team bids as the bid network
-    says at the squad it holds by then, within its purse, slots and overseas
-    places. Returns, before each lot, every team's state, the best bid of
+    `paths` whole auctions in which every team bids its value at the squad it
+    holds by then, within its purse, slots and overseas places. Returns, before each lot, every team's state, the best bid of
     the OTHERS (at least base), and the shared draw a of the lot.
     """
     rng = np.random.default_rng(seed)
     L, K = game.shape
-    R = game.roles.shape[1]
-    mu, sigma, tau = game.price
+    mu, sigma, tau = game.mu, game.sigma, game.tau
     s = {k: np.repeat(np.asarray(v, float)[None], paths, axis=0)
          for k, v in game.start.items()}
     log = {k: np.zeros((L,) + v.shape, np.float32) for k, v in s.items()}
@@ -140,25 +128,24 @@ def simulate_rivals(game, paths=200, seed=0):
         if game.overseas[i]:
             able &= s["overseas"] > 0
         location = mu[i]
-        if game.price_needs is not None:
+        if game.needs is not None:
             want = wants(s["slots"], s["held"])
             demand = np.repeat(want.sum(axis=1)[:, None], K, axis=1)
-            location = mu[i] + game.price_needs(
+            location = mu[i] + game.needs(
                 i, s["slots"].ravel(), s["overseas"].ravel(), s["held"].reshape(paths * K, -1),
                 demand.reshape(paths * K, -1)).reshape(paths, K)
             expected[i] = location.mean(axis=0)
         bid = np.exp(location + sigma[i] * rng.standard_normal((paths, K))
                      + tau[i] * shared[i][:, None])
         bid = np.where(able, np.minimum(bid, most), 0.0)
-        war = getattr(game, "war", None)
-        if war:
-            bid, meets = war_bids(bid, game.base[i], most, war["bar"][i], war, wars.gumbel(size=(paths, K)))
+        if game.war:
+            bid, meets = war_bids(bid, game.base[i], most, game.war["bar"][i], game.war, wars.gumbel(size=(paths, K)))
         order = np.argsort(-bid, axis=1)
         first = order[:, 0]
         top = bid[rows, first]
         second = bid[rows, order[:, 1]] if K > 1 else np.zeros(paths)
         others = np.where(np.arange(K)[None] == first[:, None], second[:, None], top[:, None])
-        beat[i] = np.maximum(meets if war else others, game.base[i])
+        beat[i] = np.maximum(meets if game.war else others, game.base[i])
         sold = top >= game.base[i]
         r, k = rows[sold], first[sold]
         s["purse"][r, k] -= np.maximum(second, game.base[i])[sold]
@@ -177,13 +164,12 @@ class PositionValue(nn.Module):
     a_h >= 0: increasing and concave in the purse B for every x.
     """
 
-    def __init__(self, num_roles, num_outlook, role_penalty, squad_penalty, hidden=64,
-                 num_held=None):
+    def __init__(self, num_roles, num_outlook, role_penalty, squad_penalty, money_weight=1.0, hidden=64):
         super().__init__()
-        num_held = num_roles + 4 if num_held is None else num_held
+        num_held = num_roles + 4
         self.register_buffer("role_penalty", torch.as_tensor(role_penalty, dtype=torch.float32))
         self.squad_penalty = float(squad_penalty)
-        self.money_weight = 1.0
+        self.money_weight = float(money_weight)
         self.register_buffer("horizons", torch.tensor(HORIZONS))
         self.body = nn.Sequential(nn.Linear(num_roles + 3 + num_held + num_outlook, hidden), nn.SiLU(),
                                   nn.Linear(hidden, hidden), nn.SiLU())
@@ -216,10 +202,10 @@ class PositionValue(nn.Module):
 class Agent:
     """The learned policy, shared by every team and edition."""
 
-    def __init__(self, num_roles, role_penalty, squad_penalty, hidden=64, seed=0):
+    def __init__(self, num_roles, role_penalty, squad_penalty, money_weight=1.0, hidden=64, seed=0):
         torch.manual_seed(seed)
         self.net = PositionValue(num_roles, 2 * num_roles + 3,
-                                 role_penalty, squad_penalty, hidden)
+                                 role_penalty, squad_penalty, money_weight, hidden)
         self.opt = torch.optim.Adam(self.net.parameters(), lr=3e-3)
         self.rng = np.random.default_rng(seed)
         self.log = []
@@ -351,7 +337,7 @@ class Agent:
         for N (lot, team) rows; `state` holds the rows' purse, slots,
         overseas, short, deficit and held before the lot.
         """
-        look = torch.tensor(game.outlook(), dtype=torch.float32)[torch.as_tensor(lot) + 1]
+        look = torch.tensor(game.outlook(), dtype=torch.float32)[torch.tensor(np.array(lot)) + 1]
         roles, gives = (torch.tensor(a[lot], dtype=torch.float32) for a in (game.roles, game.gives))
         state = {"held": np.zeros((len(roles), gives.shape[1])), **state}
         seas = torch.tensor(game.overseas[lot], dtype=torch.float32)

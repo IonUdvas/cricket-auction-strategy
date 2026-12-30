@@ -1,34 +1,13 @@
 """
-Input scaling for the valuation model.
+Scaling of the inputs of the value network.
 
-Nothing in this pipeline normalised its numeric inputs before this
-module existed.  The three numeric blocks that reach the network are:
-
-    player_feature_columns   raw career totals (bat_runs in the
-                             thousands, bat_balls in the thousands)
-                             sitting next to rates in [0, 1] and 0/1
-                             missing-flags
-    team_state_columns       remaining_purse, 0 .. 12500 (lakh)
-    auction_state_columns    auction_order / players_remaining,
-                             0 .. ~400
-
-Feeding those straight into `nn.Linear` with default (Kaiming-uniform,
-fan_in) init gives a pre-activation whose spread is set by the largest
-column, not by the target.  Measured at initialisation on
-representative magnitudes, `log_phi` has a standard deviation of
-roughly 300 nats -- while the entire target range is log(0.01) = -4.6
-to log(2700) = 7.9, a span of 12.5 nats.  exp() of that is where the
-279,497-lakh predictions come from.
-
-Scaling is fit on TRAIN ONLY and applied to validation, the same way
-the encoders are fit once and shared.  Unlike the encoder vocabulary
-(which carries no outcome information), a scaler fit on train+val
-would leak the validation year's feature distribution, so it is not
-done here.
+The inputs come in very different sizes: career runs in the thousands, shares between 0 and 1, a
+purse of up to 12,500 lakh. Counts with a long tail go through log(1 + x), and then every column is
+brought to mean 0 and spread 1. The scaling is worked out on the training rows only and applied to
+the held-out auction as it is.
 """
 
 import numpy as np
-import pandas as pd
 
 
 class BlockScaler:
@@ -117,7 +96,7 @@ class BlockScaler:
         # left-merge miss (an unresolved playerId) leaves the whole
         # row NaN, and filling those flags with 0 asserts the metric
         # WAS observed -- the opposite of the truth.  Flags fill to 1,
-        # values fill to 0, matching PlayerFeatureBuilder.missing_fill.
+        # values fill to 0.
         fill = {
             c: (1.0 if c.endswith("_is_missing") else 0.0)
             for c in self.columns
