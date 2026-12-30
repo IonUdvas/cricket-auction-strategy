@@ -8,14 +8,18 @@ import numpy as np
 import pandas as pd
 import torch
 
+from input_creation_2.archetypes import ARCHETYPE_TARGETS
+from input_creation_2.seasons import auction_kind
 from src import auction_model
 from src.auction_model_run import fold
+from src.practice_auctions import Edition, average_price, role_targets
 from src.training import normalise_prices, price_scale
+from valuation_model.bidding_agent import Agent
 from valuation_model.models import ValuationModel
-from valuation_model.needs import TARGETS, own_roles, scarcity_of
+from valuation_model.needs import HELD, TARGETS, NeedsEffect, own_roles, scarcity_of
 from valuation_model.scarcity import AUCTION, LEFT, TEAM
-from valuation_model.squads import OVERSEAS_LIMIT, ROLES
-from valuation_model.war_forecast import MIDDLE, SIGMA, TAU, kind_numbers, limits
+from valuation_model.squads import NUM_ROLES, OVERSEAS_LIMIT, ROLES, role_penalty_vector, role_tables
+from valuation_model.war_forecast import MIDDLE, PRICE, SIGMA, TAU, kind_numbers, limits
 from valuation_model.war_push import bar_of, push_size, pushed
 
 BLOCKS = ("player_feature_columns", "team_state_columns", "auction_state_columns")
@@ -159,7 +163,8 @@ def _changed(n, held=None, left=1.0, demand=None):
         wanted = np.where(own, float(demand), wanted)
     ahead = np.where(own, rows[list(LEFT)].to_numpy(float) * left, 1.0)
     most = lambda a: np.where(own, a, -np.inf).max(axis=1)
-    return rows.assign(focus_team_bought_max=most(have), focus_team_needed_max=most(need), needed_total=need.sum(axis=1),
+    columns = {f"{r}_{k}": a[:, i] for k, a in (("bought", have), ("needed", need)) for i, r in enumerate(ROLES)}
+    return rows.assign(**columns, focus_team_bought_max=most(have), focus_team_needed_max=most(need), needed_total=need.sum(axis=1),
                        focus_demand_max=most(wanted), worth_scarcity=scarcity_of(wanted, ahead, own))
 
 
@@ -209,6 +214,54 @@ def direction_table(d):
     g = d.groupby("what changes", sort=False)
     t["fits that go the way it should"] = [f"{int((x['change %'] * x['sign'] > 0).sum())} of {len(x)}" if x["sign"].iloc[0] else "no claim" for _, x in g]
     return t
+
+
+def _limit(value, price, plan):
+    """(N,) log limits: where log(price) + the share of the plan at that price reaches the value. The plan is flat outside the prices."""
+    x = np.log(price)
+    y = np.maximum.accumulate(x + plan, axis=1) + 1e-9 * np.arange(x.shape[1])
+    out = np.array([np.interp(v, b, a) for v, a, b in zip(value, x, y)])
+    return out + np.minimum(value - y[:, 0], 0) + np.maximum(value - y[:, -1], 0)
+
+
+def need_and_bid(fits, nets, prep, cfg):
+    """
+    What it does to a team's bid that it has none of the player's role, against all it wants. A need
+    works in two ways, through the value (NN_phi) and through the bidding plan (an empty place at the
+    end costs the agent a penalty), so `directions` shows only half of it. Here the plan is worked out
+    again at the two squads, and the limit solves log v = log c + f_k x plan(c). In percent, one row
+    per training run. Runs saved without the weights of their agent are left out.
+    """
+    out = []
+    for (year, seed), n in nets.items():
+        fit = fits[year, seed]
+        if "agent" not in fit:
+            continue
+        earlier, new = (auction_model.labelled(f) for f in fold(prep, year)[:2])
+        tables, s = role_tables(earlier, new), cfg["agent"]
+        targets, penalty = role_targets(earlier, tables), average_price(earlier)
+        agent = Agent(NUM_ROLES, role_penalty_vector(penalty), penalty, s["money_weight"], seed=seed)
+        agent.net.load_state_dict(fit["agent"])
+        scaled = normalise_prices(n.rows, n.unit)
+        edition = Edition(n.teams, tables, year, np.arange(len(n.teams)), cfg["data"]["min_squad_size"],
+                          {k: n.numbers[k] for k in ("a", "b", "c", "bar", "keen")}, s["paths"], seed, targets,
+                          lambda _: NeedsEffect(n.net, n.scalers, scaled))
+        able = n.teams[PRICE[0]].notna().to_numpy()
+        prices = np.where(able[:, None], n.teams[PRICE], 1.0 + np.arange(len(PRICE)))      # rows that cannot bid are not read
+        surplus = np.array([float(ARCHETYPE_TARGETS.get(r, 0)) for r in ROLES]) - targets
+        state, value, limit = edition.state, {}, {}
+        for held in ("none", "full"):
+            rows = _changed(n, held)
+            edition.state = {**state, "held": rows[list(HELD)].to_numpy(float),
+                             "deficit": np.maximum(rows[[f"{r}_needed" for r in ROLES]].to_numpy(float) - surplus, 0.0)}
+            plan = np.log(np.maximum.accumulate(edition.values(agent, prices, s["clip"]), axis=1) / prices)
+            value[held] = n.value(n.inputs(rows))
+            limit[held] = _limit(value[held], prices, n.numbers["f"][auction_kind(year)] * plan)
+        dv, dl = (d["none"][able] - d["full"][able] for d in (value, limit))
+        percent = lambda x: 100 * np.expm1(x.mean())
+        out.append({"auction": year, "seed": seed, "kind": auction_kind(year), "value %": percent(dv), "plan %": percent(dl - dv), "limit %": percent(dl),
+                    "rows with a higher value": (dv > 0).mean(), "rows with a higher limit": (dl > 0).mean()})
+    return pd.DataFrame(out)
 
 
 def agreement(teams):

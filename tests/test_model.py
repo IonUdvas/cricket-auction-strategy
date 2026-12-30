@@ -98,6 +98,8 @@ def test_from_a_fit_to_forecast_and_explanation(prepared, cfg, fit):
     assert (players["low"] <= players["typical"]).all() and (players["typical"] <= players["high"]).all() and (players["typical"] >= players["base"]).all()
     assert players[["chance_sold", "chance_war"]].stack().between(0, 1).all()
     net = explain.networks(fits, prepared, cfg, [2024])[2024, 0]     # rebuilt from its weights, it gives the values its training saved
+    need = explain.need_and_bid(fits, {(2024, 0): net}, prepared, cfg).iloc[0]
+    assert (1 + need["value %"] / 100) * (1 + need["plan %"] / 100) == pytest.approx(1 + need["limit %"] / 100)
     parts, start = explain.shapley(net, times=2)
     assert np.allclose(parts.sum(axis=1) + start, net.value())
 
@@ -114,7 +116,6 @@ def test_a_run_of_several_fits(tmp_path, prepared):
 
 
 # ---- nothing of the auction being forecast --------------------------------
-
 
 def with_other_outcomes(rows, seed=0):
     """The held-out auction with every bid, price and buyer replaced. What was known before each player stays."""
