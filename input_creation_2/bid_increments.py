@@ -2,8 +2,9 @@
 The auction's bid increments: how far above the standing bid the next
 bid must be, by price band and edition.
 
-Used by the replay engine for one thing: an outbid team's upper bound.
-A team outbid at N declined to bid N + increment, so its valuation is
+Used twice. The forecast moves every simulated price to the nearest bid of
+that auction (`nearest_bid`). The replay engine uses it for an outbid team's
+upper bound: a team outbid at N declined to bid N + increment, so its valuation is
 below N + increment -- not below N, which is what the engine assumed
 before (review finding M10).
 
@@ -99,3 +100,28 @@ def increment_fn(table, season):
         return increment_for(season_rows, season, amount_lakh)
 
     return _fn
+
+
+def bids(table, season, base, top):
+    """Every bid a player can get in `season`, from his base price to the first one at or above `top`, in lakh."""
+    rows = table[table["season"] == int(season)].sort_values("from_lakh")
+    if rows.empty:
+        raise KeyError(f"the bid increment table has no season {season}")
+    start, step = rows["from_lakh"].to_numpy(float), rows["increment_lakh"].to_numpy(float)
+    out = [float(base)]
+    while out[-1] < top:
+        out.append(out[-1] + step[np.searchsorted(start, out[-1], side="right") - 1])
+    return np.array(out)
+
+
+def nearest_bid(table, season, base, price):
+    """Prices in lakh moved to the nearest bid the auction allows; nan (unsold) stays nan."""
+    price = np.array(price, float)
+    sold = np.isfinite(price)
+    if sold.any():
+        p = price[sold]
+        ladder = bids(table, season, base, p.max() - 1e-6)
+        above = np.searchsorted(ladder, p - 1e-6)
+        below = np.maximum(above - 1, 0)
+        price[sold] = np.where(p - ladder[below] < ladder[above] - p, ladder[below], ladder[above])
+    return price

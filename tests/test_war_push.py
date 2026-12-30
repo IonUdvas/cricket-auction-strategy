@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from valuation_model.losses import SharedEffectIntervalLoss
+from input_creation_2.bid_increments import bids, nearest_bid, validate_increment_table
 from valuation_model.war_forecast import FINAL, LIMIT, MIDDLE, PRICE, SIGMA, TAU, WORTH, believe, distributions, forecast, learn_bar, match_hands, pool, table
 from valuation_model.war_push import (BAR, COLUMNS, POINTS, WarPushLoss, bar_of, label_rows, play, push_size, pushed, raise_hands,
                                       unpushed, war_bids)
@@ -245,3 +246,26 @@ def test_hands_and_bar_are_learned():
     base, done = np.array([20.0, 50.0, 200.0]), np.array([0.2, 0.5, 0.8])
     np.testing.assert_allclose(bar_of(base, done, got), bar_of(base, done, made["bar"]), atol=0.2)
     assert match_hands(f, hands, made) == pytest.approx(4.0, abs=2.0)
+
+
+STEPS_OF_2024 = validate_increment_table(pd.DataFrame({"season": 2024, "from_lakh": [0, 100, 200, 1000], "to_lakh": [100, 200, 1000, None], "increment_lakh": [5, 10, 20, 25]}))
+
+
+def test_a_price_goes_to_the_nearest_bid():
+    np.testing.assert_allclose(bids(STEPS_OF_2024, 2024, 75, 130), [75, 80, 85, 90, 95, 100, 110, 120, 130])
+    np.testing.assert_allclose(nearest_bid(STEPS_OF_2024, 2024, 50, [50, 52, 52.5, 104, 106, 211, 989, 991, 1012, 1013, np.nan]), [50, 50, 55, 100, 110, 220, 980, 1000, 1000, 1025, np.nan])
+    with pytest.raises(KeyError):
+        nearest_bid(STEPS_OF_2024, 2025, 50, [60])
+
+
+def test_bid_steps_move_the_prices_and_nothing_else():
+    f = lots()
+    (t, between), (u, stepped) = (forecast(f, NUMBERS, draws=300, increments=i) for i in (None, STEPS_OF_2024))
+    a, b = table(between), table(stepped)
+    legal = bids(STEPS_OF_2024, 2024, 50, 4000)
+    for c in ("typical", "low", "high"):
+        assert np.isclose(b[c].to_numpy()[:, None], legal).any(axis=1).all() and not np.isclose(a[c].to_numpy()[:, None], legal).any(axis=1).all()
+        assert np.abs(b[c] - a[c]).max() <= 12.5 + 1e-6                                              # at most half a step
+    for c in ("chance_sold", "chance_war", "hands_in_a_war"):
+        np.testing.assert_allclose(a[c], b[c])
+    np.testing.assert_allclose(t[["chance_hand", "chance_buys", *LIMIT, *FINAL]], u[["chance_hand", "chance_buys", *LIMIT, *FINAL]])

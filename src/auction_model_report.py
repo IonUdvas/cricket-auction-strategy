@@ -21,7 +21,9 @@ KEY = ["auction_year", "auction_order"]
 
 def load_fits(folder):
     """{(auction, seed): result of auction_model.train}."""
-    fits = (pickle.loads(p.read_bytes()) for p in sorted((Path(folder) / "fits").glob("*.pkl")))
+    fits = [pickle.loads(p.read_bytes()) for p in sorted((Path(folder) / "fits").glob("*.pkl"))]
+    for f in fits:
+        f["teams"].attrs = {}                    # notes of the training that pandas would copy with every step
     return {f["job"]: f for f in fits}
 
 
@@ -36,11 +38,12 @@ def real_of(teams):
     return r
 
 
-def forecast_all(fits, years, mocks=None, draws=1000, keep=None):
+def forecast_all(fits, years, mocks=None, draws=1000, keep=None, increments=None):
     """
     (players, teams) of every auction in `years`, the training runs (seeds) put
     together with the same weight. mocks: {(year, lot): mock price in lakh};
-    how far to trust them is learned from the auctions before. keep: a dict that gets the
+    how far to trust them is learned from the auctions before. increments: the bid steps of every
+    auction; every price is then moved to the nearest bid. keep: a dict that gets the
     simulated auctions themselves, {(year, lot): (base price, log(price / base price) or nan, hands)}.
     """
     players, teams, seen = [], [], []
@@ -52,7 +55,7 @@ def forecast_all(fits, years, mocks=None, draws=1000, keep=None):
         if mocks and seen:
             past = pd.concat(seen)
             miss = mock_miss([mocks.get(k, np.nan) for k in zip(past["auction_year"], past["auction_order"])], past["paid"].fillna(past["base"]))
-        t, samples = pool([forecast(f["teams"], f["numbers"], MEGA, draws, seed=n, mocks=mocks, miss=miss) for n, f in enumerate(runs)])
+        t, samples = pool([forecast(f["teams"], f["numbers"], MEGA, draws, seed=n, mocks=mocks, miss=miss, increments=increments) for n, f in enumerate(runs)])
         real = real_of(runs[0]["teams"])
         if keep is not None:
             keep.update(samples)

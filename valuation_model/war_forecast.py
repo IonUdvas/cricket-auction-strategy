@@ -6,7 +6,8 @@ In one simulated auction of a player
     value    v_j = middle_j + tau * z + sigma_j * z_j        z shared by all teams, z_j each team's own
     limit    the highest price whose value is still below v_j (the bidding rule), at most what the team can pay
     war      valuation_model/war_push.play: who fights, who raises a hand, how far everyone is pushed
-    price    the second-highest pushed limit in a war, the base price otherwise, unsold if no limit reaches base
+    price    the second-highest pushed limit in a war, the base price otherwise, unsold if no limit reaches base;
+             moved to the nearest bid the auction allows
 
 Learned here, from earlier auctions: the bar (`learn_bar`) and `keen` (`match_hands`).
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from input_creation_2.bid_increments import nearest_bid
 from valuation_model.war_push import BAR, POINTS, bar_of, bid_step, play
 
 PRICE, WORTH = [f"price_{j}" for j in range(POINTS)], [f"worth_{j}" for j in range(POINTS)]
@@ -136,11 +138,13 @@ def believe(log_price, log_mock, miss, rng):
     return np.minimum(np.searchsorted(np.cumsum(w) / w.sum(), at), len(p) - 1)
 
 
-def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=None, miss=None):
+def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=None, miss=None, increments=None):
     """
     Every player of `teams` auctioned `draws` times. numbers: a, b, c, keen and
     bar of auction_model.train. mocks: {(year, lot): mock price in lakh} and
     miss (mock_miss) let a mock price say which of these auctions to believe.
+    increments: the auctions' bid steps (input_creation_2/bid_increments.py); every price
+    is then moved to the nearest bid. None leaves the prices between two bids.
     Returns (teams, samples).
     teams:   the rows that can bid, with each team's chance to raise a hand and to buy, what it
              pays for him on average (nothing when it does not buy), and the chance that its limit (LIMIT) and its final bid (FINAL: the limit after the push it
@@ -164,6 +168,8 @@ def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=
             log_price, count, hands, buys, y, final = log_price[kept], count[kept], hands[kept], buys[kept], y[kept], final[kept]
             value = middle + g[TAU].to_numpy(float) * z[kept, None] + g[SIGMA].to_numpy(float) * own[kept]
             middle, spread = value.mean(axis=0), value.std(axis=0)
+        if increments is not None:
+            log_price = np.log(nearest_bid(increments, key[0], base, base * np.exp(log_price)) / base)
         samples[key] = (base, log_price, count)
         at = np.linspace(0, 1, STEPS)[:, None, None] * room - 1e-9
         reach = np.concatenate([(x >= at).mean(axis=1) for x in (y, final)])
@@ -222,14 +228,15 @@ def distributions(teams):
 
 
 def table(samples):
-    """One row per player: chance of a sale and of a war, and prices in lakh if he is sold."""
+    """One row per player: chance of a sale and of a war, and prices in lakh if he is sold. The typical, low and high price are each one of the simulated prices."""
+    at = lambda p, q: np.quantile(p, q, method="inverted_cdf")
     rows = []
     for (year, lot), (base, y, hands) in samples.items():
         sold, war = ~np.isnan(y), hands > 0
         p = base * np.exp(y[sold]) if sold.any() else np.array([base])
         rows.append({"auction_year": year, "auction_order": lot, "base": base, "chance_sold": sold.mean(),
-                     "chance_war": war.sum() / max(sold.sum(), 1), "typical": np.median(p), "expected": p.mean(),
-                     "low": np.quantile(p, 0.1), "high": np.quantile(p, 0.9), "chance_ten_crore": (p >= 999.99).mean(),
-                     "price_in_a_war": float(np.median(base * np.exp(y[war]))) if war.any() else np.nan,
+                     "chance_war": war.sum() / max(sold.sum(), 1), "typical": at(p, 0.5), "expected": p.mean(),
+                     "low": at(p, 0.1), "high": at(p, 0.9), "chance_ten_crore": (p >= 999.99).mean(),
+                     "price_in_a_war": float(at(base * np.exp(y[war]), 0.5)) if war.any() else np.nan,
                      "hands_in_a_war": hands[war].mean() if war.any() else np.nan})
     return pd.DataFrame(rows)
