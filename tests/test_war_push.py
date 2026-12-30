@@ -7,15 +7,14 @@ import torch
 from valuation_model.losses import SharedEffectLikelihood
 from input_creation_2.bid_increments import bids, nearest_bid, validate_increment_table
 from valuation_model.war_forecast import FINAL, LIMIT, MIDDLE, PRICE, SIGMA, TAU, WORTH, believe, distributions, forecast, learn_bar, match_hands, pool, table
-from valuation_model.war_push import (BAR, COLUMNS, POINTS, WarPushLoss, bar_of, label_rows, play, push_size, pushed, raise_hands,
-                                      unpushed, war_bids)
+from valuation_model.war_push import (BAR, COLUMNS, POINTS, WarPushLoss, bar_of, label_rows, play, push_size, pushed, raise_hands, war_bids)
 
 
 def test_push_has_an_inverse_and_stays_between_bar_and_room():
     y, room, bar = np.array([0.6, 1.0, 2.5]), np.array([3.0, 3.0, 2.6]), 0.4
     up = pushed(y, room, 1.4, bar)
     assert (up > y).all() and (up < room).all()
-    np.testing.assert_allclose(unpushed(up, room, 1.4, bar), y, rtol=1e-9)
+    np.testing.assert_allclose(pushed(up, room, -1.4, bar), y, rtol=1e-9)
     assert pushed([0.0, 0.3, 0.4, 2.0], 2.0, 1.4, bar).tolist() == [0.0, 0.3, 0.4, 2.0]           # at or below the bar, and at the most
     assert push_size(1.0, 0.0, 1.0, 2.0) == 1.0 and push_size(3.0, 0.0, 1.0, 2.0) == 1.5      # c (1 - 1/k)
 
@@ -102,7 +101,7 @@ def test_without_a_war_bids_are_values():
 def test_war_bids_are_read_before_the_push():
     a, war = three_players(3)
     got = float(WarPushLoss(learn_push=False, start={"a": 0.0, "b": 1.0, "c": {"mini": 1.5, "mega": 0}})(**a, war=war))
-    back = lambda v: 100 * np.exp(unpushed(np.log(v.numpy() / 100), np.log(20.0), 1.0, bar_of(100.0)))
+    back = lambda v: 100 * np.exp(pushed(np.log(v.numpy() / 100), np.log(20.0), -1.0, bar_of(100.0)))
     b = dict(a, lower_bid=torch.tensor(np.where(a["lower_bid"] < 1, 0.01, back(a["lower_bid"]))),
              upper_bid=torch.tensor(np.where(a["upper_bid"] == 2000, 2000.0, back(a["upper_bid"]))))      # the most he can pay stays
     assert got == pytest.approx(without_wars(b), abs=1e-6)

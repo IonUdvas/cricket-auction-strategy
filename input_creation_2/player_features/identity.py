@@ -112,10 +112,8 @@ def name_signature(name):
     comparable without making "K Gowtham" and "Krishna Gowda" comparable.
 
     A short all-caps token is an initials blob and contributes *every* letter:
-    "KL" -> "kl", not "k". The old version took only the first letter of each
-    whitespace-separated part, so every Cricsheet-style name was silently
-    truncated -- "JP Duminy" signed as ("duminy", "j") and could never match
-    "Jean-Paul Duminy" -> ("duminy", "jp").
+    "KL" -> "kl", not "k", so "JP Duminy" and "Jean-Paul Duminy" both give
+    ("duminy", "jp").
 
     Nobiliary particles contribute nothing (see `_PARTICLES`); the surname is
     still the final token, so "van der Dussen" keeps "dussen".
@@ -320,7 +318,6 @@ class PlayerIdentityResolver:
         self.unresolved = []
         self.ambiguous = []
         self.conflicts = []
-        self.collisions = []
 
         # ---- search-populated resolution cache ---------------------------
         # cricinfo_id -> person_id, straight off the register.
@@ -607,21 +604,6 @@ class PlayerIdentityResolver:
         out["person_id"] = [decisions[p][0] for p in out[id_column]]
         out["match_method"] = [decisions[p][1] for p in out[id_column]]
 
-        # Two auction playerIds landing on one Cricsheet person is the failure
-        # mode the per-playerId design cannot catch on its own: each decision
-        # is individually confident and only the pair is wrong.  Sometimes it
-        # is genuine (the auction really does carry two records for one man);
-        # sometimes it is Chris Green being handed Cameron Green's career.
-        # Either way it needs a human, so it is reported rather than guessed.
-        claimed = {}
-        for pid_, (person, _) in decisions.items():
-            if person is not None:
-                claimed.setdefault(person, []).append(pid_)
-        names = dict(zip(out[id_column], out[name_column]))
-        self.collisions = [
-            (person, sorted((p, names.get(p)) for p in pids))
-            for person, pids in claimed.items() if len(pids) > 1
-        ]
         return out
 
     def _release_weaker_claims(self, roster, decisions, id_column, name_column):

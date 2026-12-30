@@ -22,13 +22,14 @@ same player did at the same ground until the next auction, and checked on 2023 t
 Cricsheet does not say who bats which way or bowls what. That comes from STYLES (see `styles`).
 Which grounds are a team's home is set in configs/home_grounds.yaml.
 
-It takes about a minute for each auction on one processor. The auctions run side by side.
+The auctions run side by side, as many as there are processors and memory for (GB_EACH).
 """
 
 import json
 import os
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 
 import numpy as np
@@ -46,6 +47,7 @@ rae._FACTOR_ORDER = [f for f in rae._FACTOR_ORDER if f[0] != "__venue__"]   # no
 
 FOLDER = "venue_impact_cricsheet"
 STYLES = f"player_styles_{ds.UPDATE}.csv"
+GB_EACH = 4.5                  # memory that building one auction needs at its peak
 
 # Rows and features
 BAND_YEARS    = 3              # rows are venue x band of this many years, counted back from each cutoff
@@ -445,15 +447,25 @@ def _one(job):
     return snapshot(*job)
 
 
+def side_by_side():
+    """How many auctions at a time: one per processor, as far as the free memory goes (GB_EACH)."""
+    try:
+        with open("/proc/meminfo") as f:
+            free = next(int(line.split()[1]) for line in f if line.startswith("MemAvailable")) / 1e6
+    except (OSError, StopIteration):
+        free = float("inf")
+    return max(1, min(os.cpu_count() or 1, int(free // GB_EACH)))
+
+
 def build(bbb, years=None, at_a_time=None):
     """(player_venue_impact, venue_rows, cape_match_lines)."""
     global df
     df = load_balls(bbb)
     jobs = [(y, d) for y, d in AUCTION_DATES.items() if y in (years or AUCTION_DATES)]
-    n = min(at_a_time or os.cpu_count() or 1, len(jobs))
+    n = min(at_a_time or side_by_side(), len(jobs))
     if n > 1:                                        # the processes share the table of balls, newest and longest auctions first
-        with get_context("fork").Pool(n) as pool:
-            done = pool.map(_one, jobs[::-1], chunksize=1)[::-1]
+        with ProcessPoolExecutor(n, mp_context=get_context("fork")) as pool:      # stops with an error if the system ends one of them
+            done = list(pool.map(_one, jobs[::-1]))[::-1]
     else:
         done = [_one(j) for j in jobs]
     impact, rows = (pd.concat(t, ignore_index=True) for t in zip(*done))

@@ -80,9 +80,6 @@ class BlockScaler:
         # than let one row re-scale a whole batch.
         return np.clip(scaled, -10.0, 10.0).astype(np.float32)
 
-    def fit_transform(self, frame, columns):
-        return self.fit(frame, columns).transform(frame)
-
     # ------------------------------------------------------------------
 
     def _raw(self, frame):

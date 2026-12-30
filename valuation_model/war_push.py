@@ -83,15 +83,10 @@ def push_size(rivals, a, b, c):
 
 
 def pushed(y, room, push, bar=0.0):
-    """The limit after a push. The bar stays the bar, room stays room, and nothing below the bar moves."""
+    """The limit after a push. The bar stays the bar, room stays room, and nothing below the bar moves. The push with a minus sign undoes it."""
     y, left = np.asarray(y, float), np.maximum(np.asarray(room, float) - bar, 1e-3)
     x = np.clip((y - bar) / left, 1e-6, 1 - 1e-6)
     return np.where((y > bar) & (y < bar + left), bar + left / (1 + (1 - x) / x * np.exp(-np.asarray(push, float))), y)
-
-
-def unpushed(y, room, push, bar=0.0):
-    """The limit before the push."""
-    return pushed(y, room, -np.asarray(push, float), bar)
 
 
 def raise_hands(limits, order):

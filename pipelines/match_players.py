@@ -3,13 +3,15 @@ Who is this player in the ball-by-ball data? For the players the names alone do 
 
     python -m pipelines.match_players
 
-Run it when an auction is added. It lists two kinds of player:
+Run it when an auction is added. It lists three kinds of player:
 
     not found    no person has a name like his (Cricsheet files Varun Chakravarthy as "CV Varun"),
                  or several do
     conflicting  the spellings of his name in different years point to different people
+    shared       two players of the auctions are matched to the same person: the auction lists one
+                 man twice, or one of them has been given another man's record
 
-Next to each it shows who played for his team in his seasons and is not yet taken by another
+Next to each of the first two it shows who played for his team in his seasons and is not yet taken by another
 player. Where that leaves one person, a row for cricinfo_resolution.csv is written to
 match_proposals.csv. Nothing is applied: read them, and add the ones you believe to the table.
 """
@@ -75,6 +77,14 @@ def main():
         played = [c for c, n in balls.items() if n]
         if len(played) == 1:
             propose(player, name, played[0], "the only one of the candidates who played in the IPL")
+
+    owners = {}
+    for player, person in careers.person_by_player.items():
+        owners.setdefault(person, []).append(player)
+    first_name = every.drop_duplicates("playerId").set_index("playerId")["playerName"]
+    for person, players in owners.items():
+        if len(players) > 1:
+            print(f"\nshared: {person}  {name_of.get(person, '?')} is matched to {', '.join(f'{first_name.get(p)} ({p})' for p in players)}")
 
     unknown = every[~every["playerId"].isin([*careers.person_by_player, *conflicting])]
     for player, rows in unknown.groupby("playerId", sort=False):

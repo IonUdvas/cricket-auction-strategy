@@ -120,15 +120,15 @@ training runs together. Nothing is held back from the training.
 
 | | | 2025 | 2026 | 2027 |
 |---|---|---|---|---|
-| Price error, mean \|log(forecast / real)\| | Our model | 0.432 | 0.635 | 0.621 |
-|  | Price-only network | 0.599 | 0.684 | 0.747 |
+| Price error, mean \|log(forecast / real)\| | Our model | 0.441 | 0.644 | 0.627 |
+|  | Price-only network | 0.599 | 0.684 | 0.746 |
 |  | Base price only | 0.779 | 0.615 | 0.742 |
 |  | Mocks, followed blindly |  | 0.586 | 0.842 |
-| Range error (CRPS on log price) | Our model | 0.314 | 0.424 | 0.462 |
+| Range error (CRPS on log price) | Our model | 0.316 | 0.424 | 0.464 |
 |  | Price-only network | 0.414 | 0.487 | 0.543 |
 |  | Base price only | 0.779 | 0.615 | 0.742 |
 |  | Mocks, followed blindly |  | 0.586 | 0.842 |
-| Spearman correlation with the real prices | Our model | 0.883 | 0.703 | 0.719 |
+| Spearman correlation with the real prices | Our model | 0.882 | 0.702 | 0.719 |
 |  | Price-only network | 0.825 | 0.577 | 0.712 |
 |  | Base price only | 0.777 | 0.642 | 0.661 |
 |  | Mocks, followed blindly |  | 0.696 | 0.567 |
@@ -142,7 +142,9 @@ previous prices. The mocks are the published mock auctions taken as the
 forecast; the press lists for 2025 are not complete enough to compare. Where
 the model is right and wrong, what drives a value, which teams it finds alike,
 the appendix with 2022 to 2024 and the limitations:
-[docs/RESULTS.md](docs/RESULTS.md).
+[docs/RESULTS.md](docs/RESULTS.md). The unrounded numbers and the versions they were made with are in
+[docs/final_results.json](docs/final_results.json). All of them come from one run of
+`notebooks/auction_model.ipynb` on Kaggle, on 30 December 2026.
 
 ## Running it
 
@@ -152,7 +154,8 @@ pip install -r requirements.txt
 
 [notebooks/auction_model.ipynb](notebooks/auction_model.ipynb) runs everything from the raw data and
 writes every result. On Kaggle, attach the two datasets below, switch the internet on, and choose
-**Save Version**, **Save & Run All**.
+**Save Version**, **Save & Run All**. It takes about three hours, and at the end it saves the trained
+models as a Kaggle Model.
 
 [notebooks/reviewer_walkthrough.ipynb](notebooks/reviewer_walkthrough.ipynb) is the short way in. It
 builds the tables from the original data, puts them through the saved models, works out one player by
@@ -182,7 +185,7 @@ report.team_distributions(teams)                             #    a middle and a
 | 1. ball-by-ball tables | about 5 min, once per session | no |
 | 2. table | about 2 min | no |
 | home-ground table (`pipelines/build_home_fit.py`), only if no dataset has it | about 5 min | yes: every auction on its own |
-| 3. trainings | 8 to 9 min each, about 70 min for all 30 on four processors | yes: every auction and seed on its own, `run_all` runs one per processor |
+| 3. trainings | 12 to 20 min each on Kaggle, about 2 hours 20 min for all 30 on four processors | yes: every auction and seed on its own, `run_all` runs one per processor |
 | 4. forecasts, all six auctions | under 1 min | yes: every auction on its own |
 | what drives a value (`src/auction_model_explain.py`) | about 1 min | yes: every training on its own |
 | price-only network (`src/price_only.py`) | about 1.5 min per auction | yes: every auction on its own |
@@ -200,10 +203,13 @@ The tests need no data and take about two minutes: `python -m pytest tests`.
 | `udvasbasak2/ipl-auction-model-inputs` | Cricsheet matches (`cricsheet/`), and in `update_2027/` the roles, identities, debuts, bid steps, mock prices and the home-ground numbers of every auction |
 | `udvasbasak2/ipl-auction-trail-data` | the bids, players and earnings of every auction |
 
-For a reviewer the same things come in three packages, and what each file is and where it comes from is
-in [docs/DATA.md](docs/DATA.md): the original data, which can be public; one small table that cannot
-(batting hand and bowling type of 6,633 people, only needed to build the home-ground table again); and
-the saved models.
+For the reviewer notebook the same things come in three packages. It finds them by the files in them.
+
+| Package | Holds |
+|---|---|
+| `ipl-auction-review-data` (dataset) | the original data: matches, auctions, players, mock prices, and the home-ground table |
+| `ipl-auction-review-private` (dataset, private) | batting hand and bowling type of 6,633 people, from a feed that may not be passed on. It is only needed to build the home-ground table again; without it the table of the first package is used |
+| `ipl-auction-models` ([Kaggle Model](https://www.kaggle.com/models/udvasbasak2/ipl-auction-models)) | the 30 trained models behind the results, their settings and `final_results.json` |
 
 `data_sources.py` finds the files by name. Away from Kaggle, set `CRICKET_DATA_DIR` to a folder that
 holds the same files, or to several separated by `:`. What is known to be odd in the data, and how
