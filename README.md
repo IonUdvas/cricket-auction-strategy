@@ -61,7 +61,11 @@ log v = log limit + f * log(value the plan needs at that price / that price)
 ```
 
 `f` is learned from the bids, one number for mini and one for mega auctions. A
-limit never passes the most the team can pay.
+limit never passes the most the team can pay. For the agent, money left at the
+end counts half as much as money spent on a player (`rl_double.money_weight:
+0.5`, as the notebook sets it), because it can still be used later but adds
+nothing to the squad being built now. Values from 0.1 to 1 give nearly the same
+prices, with differences no larger than chance.
 
 **3. War or base price.** A team fights only if its limit is above an adaptive
 threshold:
@@ -85,7 +89,8 @@ for mega auctions. The push acts on how much of its room above the threshold a
 team uses, so a pushed limit never passes what the team can pay
 (`valuation_model/war_push.py`).
 
-**6. Price.** The second-highest pushed limit.
+**6. Price.** The second-highest pushed limit, moved to the nearest bid the
+auction allows (`input_creation_2/bid_increments.py`).
 
 A forecast plays each player's auction many times and reads the chances, the
 price range and each team's distribution off these simulated auctions
@@ -167,10 +172,12 @@ python -m src.auction_model_run <folder> <auction> <seed> <steps>
 and `src/auction_model_report.py` turns the fits into forecasts:
 
 ```python
+from input_creation_2.bid_increments import load_increment_table
 from src import auction_model_report as report
 fits = report.load_fits(folder)
-players, teams = report.forecast_all(fits, [2026])     # one row per player; one per player and team
-report.team_distributions(teams)                       # a middle and a spread for every team and player
+steps = load_increment_table("bid_increments_2027.csv")                    # the steps between bids, every season
+players, teams = report.forecast_all(fits, [2026], increments=steps)       # one row per player; one per player and team
+report.team_distributions(teams)                                           # a middle and a spread for every team and player
 ```
 
 ---
@@ -202,7 +209,8 @@ update_2027/    edition_2027.py          order, purses and date of the 2027 auct
 
 `bid_increments.csv` is derived from the auction trail by the Kaggle notebook
 `derive_bid_increments.ipynb` (kept outside this repo). Without it the replay
-engine keeps the old outbid bound and says so.
+engine keeps the old outbid bound and says so, and a forecast needs it to put
+its prices on real bids. The `update_2027` folder has the table with 2027 added.
 
 The directory names are load-bearing: `data_sources` recognises the mount by
 looking for `shotquality/`, and `cricsheet_sources()` globs `cricsheet/*.zip`.
