@@ -114,3 +114,30 @@ def test_a_run_of_several_fits(tmp_path, prepared):
 
 
 # ---- nothing of the auction being forecast --------------------------------
+
+
+def with_other_outcomes(rows, seed=0):
+    """The held-out auction with every bid, price and buyer replaced. What was known before each player stays."""
+    rng, out = np.random.default_rng(seed), rows.copy()
+    out.attrs = dict(rows.attrs)
+    known, lot = (rows["observation_type"] != "unknown").to_numpy(), pd.factorize(rows["auction_order"])[0]
+    sold, price = (rng.random(lot.max() + 1) < 0.6)[lot], rows["basePrice"].to_numpy() * rng.uniform(1, 40, lot.max() + 1)[lot]
+    bid = known & sold & (rng.random(len(rows)) < 0.4)
+    winner = np.zeros(len(rows), bool)
+    winner[rows[bid].drop_duplicates("auction_order").index] = True
+    out["auctionPrice"], out["auctionStatus"], out["winner"] = np.where(sold, price, np.nan), np.where(sold, "SOLD", "UNSOLD"), winner
+    out["lower"] = np.where(bid, price * np.where(winner, 1, 0.8), np.where(known, 0.01, np.nan))
+    out["upper"] = np.where(winner, 4 * price, np.where(bid, price * 1.1, np.where(known, rows["basePrice"], np.nan)))
+    out["observation_type"] = np.select([winner, bid, known], ["right", "interval", "left"], "unknown")
+    return out.assign(last_bid=out["lower"].where(bid), playsForTeam=None)
+
+
+OUTCOMES = {"auctionPrice", "observation_type", "winner", "lower", "upper", "hands"}
+
+
+def test_no_outcome_of_the_auction_enters_its_forecast(prepared, cfg, fit):
+    before, new, *rest = prepared
+    other = auction_model.train((before, with_other_outcomes(new), *rest), 0, cfg)
+    assert other["numbers"] == fit["numbers"]
+    kept = [c for c in fit["teams"] if c not in OUTCOMES]
+    pd.testing.assert_frame_equal(other["teams"][kept], fit["teams"][kept])

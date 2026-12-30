@@ -63,8 +63,8 @@ def labelled(frame):
     return out
 
 
-def add_room(frame, tables, min_squad):
-    """war_room: log of the most the team can pay over the base price."""
+def add_room(frame, tables, min_squad, with_bids):
+    """war_room: log of the most the team can pay over the base price. with_bids: the bids of these auctions may be used."""
     room = np.ones(len(frame))
     years = frame["auction_year"].to_numpy()
     for y in sorted(set(years)):
@@ -73,8 +73,9 @@ def add_room(frame, tables, min_squad):
         arr = EditionArrays(f, tables[y], min_squad_size=min_squad)
         i = f["auction_order"].map({o: n for n, o in enumerate(arr.order)}).to_numpy()
         k = f["team"].map({t: n for n, t in enumerate(arr.teams)}).to_numpy()
-        # A bid the replay says he could not afford shows that he could.
-        most = np.maximum(arr.max_bid[i, k], 1.02 * f["lower"].to_numpy(float))
+        most = arr.max_bid[i, k]
+        if with_bids:       # a bid above what the replay says a team could pay shows that it could
+            most = np.maximum(most, 1.02 * f["lower"].to_numpy(float))
         room[index] = np.log(np.maximum(most / arr.base[i], 1.001))
     return room
 
@@ -137,8 +138,8 @@ class Fold:
         self.seed, self.cfg = int(seed), cfg
         self.earlier, self.new = (with_scarcity(labelled(f)) for f in (earlier, new))
         self.tables, self.min_squad = role_tables(self.earlier, self.new), cfg["data"]["min_squad_size"]
-        for f in (self.earlier, self.new):
-            f["war_room"] = add_room(f, self.tables, self.min_squad)
+        self.earlier["war_room"] = add_room(self.earlier, self.tables, self.min_squad, with_bids=True)
+        self.new["war_room"] = add_room(self.new, self.tables, self.min_squad, with_bids=False)      # its bids are what is forecast
         self.history = []
 
     def note(self, step, began, **numbers):
