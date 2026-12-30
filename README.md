@@ -152,7 +152,14 @@ pip install -r requirements.txt
 
 [notebooks/auction_model.ipynb](notebooks/auction_model.ipynb) runs everything from the raw data and
 writes every result. On Kaggle, attach the two datasets below, switch the internet on, and choose
-**Save Version**, **Save & Run All**. The same steps in Python:
+**Save Version**, **Save & Run All**.
+
+[notebooks/reviewer_walkthrough.ipynb](notebooks/reviewer_walkthrough.ipynb) is the short way in. It
+builds the tables from the original data, puts them through the saved models, works out one player by
+hand, and compares the results with the published ones. It trains nothing, unless its switch for one
+training is turned on.
+
+The steps in Python:
 
 ```python
 import pickle
@@ -174,6 +181,7 @@ report.team_distributions(teams)                             #    a middle and a
 |---|---|---|
 | 1. ball-by-ball tables | about 5 min, once per session | no |
 | 2. table | about 2 min | no |
+| home-ground table (`pipelines/build_home_fit.py`), only if no dataset has it | about 5 min | yes: every auction on its own |
 | 3. trainings | 8 to 9 min each, about 70 min for all 30 on four processors | yes: every auction and seed on its own, `run_all` runs one per processor |
 | 4. forecasts, all six auctions | under 1 min | yes: every auction on its own |
 | what drives a value (`src/auction_model_explain.py`) | about 1 min | yes: every training on its own |
@@ -191,6 +199,11 @@ The tests need no data and take about two minutes: `python -m pytest tests`.
 |---|---|
 | `udvasbasak2/ipl-auction-model-inputs` | Cricsheet matches (`cricsheet/`), and in `update_2027/` the roles, identities, debuts, bid steps, mock prices and the home-ground numbers of every auction |
 | `udvasbasak2/ipl-auction-trail-data` | the bids, players and earnings of every auction |
+
+For a reviewer the same things come in three packages, and what each file is and where it comes from is
+in [docs/DATA.md](docs/DATA.md): the original data, which can be public; one small table that cannot
+(batting hand and bowling type of 6,633 people, only needed to build the home-ground table again); and
+the saved models.
 
 `data_sources.py` finds the files by name. Away from Kaggle, set `CRICKET_DATA_DIR` to a folder that
 holds the same files, or to several separated by `:`. What is known to be odd in the data, and how
@@ -216,8 +229,10 @@ rows[feature_columns()] = grounds.features(rows, {"RCB": {"raipur": 1}})
 ```
 data_sources.py, kaggle_session.py    where the data is; from a fresh session to every input file
 configs/                              the settings and the home grounds
-notebooks/auction_model.ipynb         the results
-pipelines/                            build the ball-by-ball tables; helpers for new players
+notebooks/auction_model.ipynb         the results: all 30 trainings and every number
+notebooks/reviewer_walkthrough.ipynb  the forecast step by step, from the original data and the saved models
+pipelines/                            build the ball-by-ball tables, the bid steps and the home-ground table; helpers for new players
+cape/                                 Impact of every ball, for the home-ground table
 input_creation_2/                     from the files to the rows
   seasons.py, auction_order.py          dates and purses; who was called when
   auction_replay_engine.py              what each team's bids say, and the state it was in

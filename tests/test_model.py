@@ -118,6 +118,10 @@ def test_a_run_of_several_fits(tmp_path, prepared):
     assert fits[2024, 1]["job"] == (2024, 1) and fits[2024, 1]["steps"] == 5
     assert run.settings_of(tmp_path)["agent"]["paths"] == 10
     run.run_all(tmp_path, [(2024, 0)], steps=5)                    # already there
+    run.save_models(fits, tmp_path / "models", run.settings_of(tmp_path, 5))
+    models, cfg = run.load_models(tmp_path / "models")
+    assert set(models) == set(fits) and "teams" not in models[2024, 0]
+    pd.testing.assert_frame_equal(run.forecast_with(models, prepared, cfg)[2024, 1]["teams"], fits[2024, 1]["teams"])
 
 
 def test_the_summary_of_a_table_shows_another_input(prepared):

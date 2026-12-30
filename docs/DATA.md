@@ -1,5 +1,22 @@
 # What to know about the data
 
+## What goes in
+
+Raw: collected and not changed. By hand: somebody read a source and typed or checked it. Built: made by the code.
+
+| Input | Kind | Source |
+|---|---|---|
+| `cricsheet/*_json.zip`, `people.csv` | raw | [Cricsheet](https://cricsheet.org), Open Data Commons Attribution License |
+| `completed_players`, `auction_trail`, `earnings` | raw | the auction pages of Cricbuzz, 2018 to 2027 |
+| `cricbuzz_debuts_2027.csv` | raw | the player pages of Cricbuzz (`pipelines/scrape_debuts.py`); the first T20 internationals of 50 players from Cricsheet and match reports |
+| `player_archetypes_2027.csv` | raw and by hand | date of birth, batting hand, bowling style and role from Cricbuzz, for the 48 new players of 2027 from the printed auction list; role tags by hand. The tags that depend on performance are not read: `asof_tags.py` works them out for every auction |
+| `cricinfo_resolution_2027.csv`, `identity_overrides_2027.csv` | by hand | 33 players linked to their Cricsheet record and 3 wrong matches blocked, each with its reason |
+| `player_names_2027.csv` | taken from a private feed | everyday names of 839 people: the players of the auctions and the namesakes they could be mistaken for |
+| `player_styles_2027.csv` | taken from a private feed | batting hand and kind of bowling of 6,633 people. Only `pipelines/build_home_fit.py` reads it |
+| `mock_prices_2027.csv` | by hand | press reports, each with its link. Only the extension reads it |
+| `configs/home_grounds.yaml`, `configs/ground_names.yaml`, `input_creation_2/seasons.py` | by hand | announced home grounds, spellings of grounds, dates and purses |
+| ball-by-ball tables, `bid_increments_2027.csv`, `venue_impact_cricsheet/` | built | `pipelines/build_bbb.py`, `build_bid_steps.py`, `build_home_fit.py` |
+
 ## Corrections
 
 * **Order of the players.** The rosters carry the time each record was last changed. Records that
@@ -20,10 +37,12 @@
 ## What a forecast knows that a team did not
 
 The forecast of an auction uses no bid, price or buyer of that auction in its training, and a test
-replaces them all to check it (`tests/test_model.py`). Four things are still read from after the day:
+replaces them all to check it (`tests/test_model.py`). Five things are still read from after the day:
 
 * The state before each player (purses, squads, who is still to come) is the real one, so the
   auctions are forecast player by player, given what had happened until then.
+* The bid steps of an auction are measured on its own bids. They are a rule of the auction that every
+  team knows on the day; no source prints them for all years.
 * What a player is (batting hand, bowling style, keeper, the role in his profile) comes from
   one table made today. What he does (opener, finisher, death bowler) is worked out from the
   matches before each auction.

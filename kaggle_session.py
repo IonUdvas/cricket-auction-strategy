@@ -6,7 +6,8 @@ From a fresh session to the paths of every input file:
 
 The ball-by-ball tables are built from the Cricsheet matches the first time (about five minutes)
 and used again after that. They are not kept in a dataset, where they could fall behind the
-matches without anyone noticing.
+matches without anyone noticing. The bid steps and the home-ground table are built too if no
+dataset has them; the second needs the batting hands and bowling types of pipelines/build_home_fit.py.
 """
 
 import os
@@ -28,12 +29,16 @@ def _run(module):
 
 def prepare():
     """Builds what is missing and returns {name: path} (data_sources.locate)."""
-    files = ds.locate(ball_tables=False)        # first, so that a missing dataset stops here and not after the build
+    ds.locate(built=False)                      # first, so that a missing dataset stops here and not after the build
     if not ds.bbb_dir(required=False):
         _run("pipelines.build_bbb")
     if not os.path.exists(os.path.join(ds.bbb_dir(), "player_crosswalk.parquet")):
         _run("pipelines.build_player_names")
-    files["bbb_dir"] = ds.bbb_dir()
+    if not ds.find_file(ds.FILES["bid_increments"], required=False):
+        _run("pipelines.build_bid_steps")
+    if not ds.home_fit_dir(required=False):
+        _run("pipelines.build_home_fit")
+    files = ds.locate()
     for name, path in files.items():
         print(f"{name:15s} {path}")
     return files

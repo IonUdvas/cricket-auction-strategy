@@ -7,8 +7,9 @@ players' Cricinfo ids, which Cricsheet's register also carries.
 
     python -m pipelines.build_player_names
 
-That feed is private. Only the names are taken from it, so a dataset may hold NAMES in its place: the
-table of `everyday_names`, two columns and nothing else of the feed.
+That feed is private. A dataset can hold NAMES in its place: the columns of `everyday_names` for the
+players of the auctions and the namesakes they could be mistaken for (839 people), which gives the
+same matches.
 """
 
 import os
