@@ -6,6 +6,9 @@ with, and there are other H Patels. A second ball-by-ball feed has the everyday 
 players' Cricinfo ids, which Cricsheet's register also carries.
 
     python -m pipelines.build_player_names
+
+That feed is private. Only the names are taken from it, so a dataset may hold NAMES in its place: the
+table of `everyday_names`, two columns and nothing else of the feed.
 """
 
 import os
@@ -15,6 +18,7 @@ import pandas as pd
 import data_sources as ds
 
 FEEDS = ("t20_bbb-updated", "t20_bbb")      # the newer one, and the older one, which has matches the newer dropped
+NAMES = f"player_names_{ds.UPDATE}.csv"
 
 
 def _read(name):
@@ -25,11 +29,19 @@ def _read(name):
                       for i, n in (("p_bat", "bat"), ("p_bowl", "bowl"))])
 
 
-def build(people):
-    """One row per person: person_id, display_name, cricinfo_id. people: people.parquet as a frame."""
+def everyday_names():
+    """One row per Cricinfo id: cricinfo_id, display_name."""
+    ready = ds.find_file(NAMES, required=False)
+    if ready:
+        return pd.read_csv(ready, keep_default_na=False)
     names = pd.concat([_read(f) for f in FEEDS]).dropna()
     names["cricinfo_id"] = names["cricinfo_id"].astype("int64")
-    names = names.sort_values("display_name").drop_duplicates("cricinfo_id")
+    return names.sort_values("display_name").drop_duplicates("cricinfo_id")
+
+
+def build(people):
+    """One row per person: person_id, display_name, cricinfo_id. people: people.parquet as a frame."""
+    names = everyday_names()
     ids = people.dropna(subset=["key_cricinfo"]).astype({"key_cricinfo": "int64"})
     ids = ids[~ids["key_cricinfo"].duplicated(keep=False)]      # an id given to two people says who neither is
     return ids[["person_id", "key_cricinfo"]].rename(columns={"key_cricinfo": "cricinfo_id"}).merge(names, on="cricinfo_id")

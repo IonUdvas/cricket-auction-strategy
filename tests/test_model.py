@@ -115,6 +115,17 @@ def test_a_run_of_several_fits(tmp_path, prepared):
     run.run_all(tmp_path, [(2024, 0)], steps=5)                    # already there
 
 
+def test_the_summary_of_a_table_shows_another_input(prepared):
+    from src.table import differences, summary
+    before, new, *rest = prepared
+    changed = new.copy()
+    changed.attrs = dict(new.attrs)
+    column = new.attrs["player_feature_columns"][0]
+    changed.loc[0, column] = changed.loc[0, column] + 1.0
+    assert differences(summary(prepared), summary(prepared)) == []
+    assert differences(summary(prepared), summary((before, changed, *rest))) == [column]
+
+
 # ---- nothing of the auction being forecast --------------------------------
 
 def with_other_outcomes(rows, seed=0):

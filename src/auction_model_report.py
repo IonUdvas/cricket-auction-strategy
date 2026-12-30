@@ -12,7 +12,7 @@ import pandas as pd
 
 from input_creation_2.seasons import MEGA_AUCTIONS as MEGA
 from valuation_model.mock_prices import attach_mock_prices, load_mock_prices
-from valuation_model.war_forecast import SIGMA, TAU, distributions, forecast, mock_miss, pool, table
+from valuation_model.war_forecast import PRICE, SIGMA, TAU, distributions, forecast, mock_miss, pool, table
 from valuation_model.war_push import push_size
 
 KEY = ["auction_year", "auction_order"]
@@ -300,6 +300,26 @@ def situations(p, t):
     out = {k: t.assign(group=g, kind=kind).dropna(subset=["group"]).groupby(["kind", "group"], observed=True).agg(ours=("chance_hand", "mean"), real=("bid", "mean"), cases=("bid", "size")).unstack("kind")
            for k, g in groups.items()}
     return pd.concat(out, names=["what", "group"]).swaplevel(axis=1).sort_index(axis=1, level=0, sort_remaining=False)
+
+
+def need_in_bids(t, draws=2000):
+    """
+    In the recorded bids: how much more often a team bids for a sold player for every further place it
+    is short of in his role, against the other teams that could bid for the same player. In
+    percentage points per auction, with the 95% interval when the players are drawn again at random.
+    """
+    rng, out = np.random.default_rng(0), {}
+    t = t[t[PRICE[0]].notna() & t.groupby(KEY)["winner"].transform("any")]
+    for year, g in t.groupby("auction_year"):
+        lot = g["auction_order"]
+        need, bid = g["focus_team_needed_max"].astype(float), g["observation_type"].isin(["interval", "right"]).astype(float)
+        need, bid = need - need.groupby(lot).transform("mean"), bid - bid.groupby(lot).transform("mean")
+        above, below = (x.groupby(lot).sum().to_numpy() for x in (need * bid, need ** 2))
+        again = rng.integers(0, len(above), (draws, len(above)))
+        slopes = above[again].sum(axis=1) / below[again].sum(axis=1)
+        out[year] = {"players": len(above), "points per place short": 100 * above.sum() / below.sum(),
+                     "low": 100 * np.quantile(slopes, 0.025), "high": 100 * np.quantile(slopes, 0.975)}
+    return pd.DataFrame(out).T.rename_axis("auction")
 
 
 def team_distributions(t):

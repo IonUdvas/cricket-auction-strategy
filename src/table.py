@@ -84,3 +84,20 @@ def build(files, years=tuple(AUCTION_DATES), min_squad_size=18, home_grounds=HOM
         part.attrs = {**blocks, "role_columns": role_names, "cape_names": cape_names}
         parts.append(part)
     return (*parts, encoders, role_names)
+
+
+def summary(prepared):
+    """
+    {input: [its sum over all auctions but the last, its sum over the last]}, and the number of rows. Two
+    tables with the same summary were built from the same data: a missing folder of matches or an older
+    register of players changes it, although the build itself has no reason to stop.
+    """
+    names = [*prepared[0].attrs["player_feature_columns"], *prepared[0].attrs["role_columns"], "lower", "upper", "remaining_purse", "remaining_slots"]
+    out = {c: [float(rows[c].astype(float).sum()) for rows in prepared[:2]] for c in names}
+    return {**out, "rows": [float(len(rows)) for rows in prepared[:2]]}
+
+
+def differences(one, other, tolerance=1e-6):
+    """The inputs in which two summaries are not the same."""
+    same = lambda a, b: all(abs(x - y) <= tolerance * max(abs(x), abs(y), 1.0) for x, y in zip(a, b))
+    return sorted(set(one) ^ set(other)) + [c for c in one if c in other and not same(one[c], other[c])]
