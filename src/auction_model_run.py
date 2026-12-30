@@ -26,6 +26,9 @@ import torch
 from src import auction_model, settings
 
 
+MODEL = ("job", "steps", "numbers", "first", "model", "scalers", "agent", "history", "minutes")      # what save_models keeps
+
+
 def name_of(job):
     return "{}_{}".format(*job)
 
@@ -62,6 +65,28 @@ def one(folder, year, seed, steps=None):
     part = path.with_suffix(".part")            # a run that is stopped here must not leave half a file
     part.write_bytes(pickle.dumps(result))
     part.replace(path)
+
+
+def save_models(fits, folder, cfg):
+    """What a forecast needs of every training, without its forecast: one small file for each, and settings.json. For others to use."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    for job, f in fits.items():
+        (folder / f"{name_of(job)}.pkl").write_bytes(pickle.dumps({k: f[k] for k in MODEL}))
+    first = next(iter(fits.values()))
+    (folder / "settings.json").write_text(json.dumps({"steps": first["steps"], "settings": cfg}, indent=1))
+
+
+def load_models(folder):
+    """({(auction, seed): model}, their settings) of save_models."""
+    folder = Path(folder)
+    models = {tuple(f["job"]): f for f in (pickle.loads(p.read_bytes()) for p in sorted(folder.glob("*_*.pkl")))}
+    return models, json.loads((folder / "settings.json").read_text())["settings"]
+
+
+def forecast_with(models, prepared, cfg):
+    """The saved models with their forecast (teams) worked out again from the table. Nothing is learned."""
+    return {j: {**f, "teams": auction_model.forecast(f, fold(prepared, j[0]), j[1], cfg)} for j, f in models.items()}
 
 
 def run_all(folder, jobs, steps=None, at_a_time=None):

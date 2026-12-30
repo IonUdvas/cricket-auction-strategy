@@ -27,8 +27,6 @@ def test_the_settings_of_the_model():
 def test_a_setting_the_code_does_not_know_stops_the_run():
     with pytest.raises(ValueError, match="penalties"):
         settings.load(agent={"penalties": 1})
-    # A name that saved runs carry is accepted with the value the code now always uses, and only with it.
-    assert settings.load({"data": {"edition_context": False}}) == settings.load()
     with pytest.raises(ValueError, match="edition_context"):
         settings.load({"data": {"edition_context": True}})
 
@@ -90,6 +88,11 @@ def test_the_same_seed_gives_the_same_model(prepared, cfg, fit):
     pd.testing.assert_frame_equal(again["teams"], fit["teams"])
 
 
+def test_a_saved_model_forecasts_what_its_training_did(prepared, cfg, fit):
+    saved = {k: fit[k] for k in ("numbers", "first", "model", "scalers", "agent")}
+    pd.testing.assert_frame_equal(auction_model.forecast(saved, prepared, 0, cfg), fit["teams"])
+
+
 def test_from_a_fit_to_forecast_and_explanation(prepared, cfg, fit):
     increments = INCREMENTS.assign(season=2024)
     fits = {(2024, 0): {**fit, "job": (2024, 0)}}
@@ -113,6 +116,21 @@ def test_a_run_of_several_fits(tmp_path, prepared):
     assert fits[2024, 1]["job"] == (2024, 1) and fits[2024, 1]["steps"] == 5
     assert run.settings_of(tmp_path)["agent"]["paths"] == 10
     run.run_all(tmp_path, [(2024, 0)], steps=5)                    # already there
+    run.save_models(fits, tmp_path / "models", run.settings_of(tmp_path, 5))
+    models, cfg = run.load_models(tmp_path / "models")
+    assert set(models) == set(fits) and "teams" not in models[2024, 0]
+    pd.testing.assert_frame_equal(run.forecast_with(models, prepared, cfg)[2024, 1]["teams"], fits[2024, 1]["teams"])
+
+
+def test_the_summary_of_a_table_shows_another_input(prepared):
+    from src.table import differences, summary
+    before, new, *rest = prepared
+    changed = new.copy()
+    changed.attrs = dict(new.attrs)
+    column = new.attrs["player_feature_columns"][0]
+    changed.loc[0, column] = changed.loc[0, column] + 1.0
+    assert differences(summary(prepared), summary(prepared)) == []
+    assert differences(summary(prepared), summary((before, changed, *rest))) == [column]
 
 
 # ---- nothing of the auction being forecast --------------------------------

@@ -43,21 +43,10 @@ tempCodeRunnerFile.py
 .DS_Store
 Thumbs.db
 
-###############################################################################
-# DATA -- none of this belongs in the repository
-#
-# Every byte of data lives in a Kaggle Dataset. See data_sources.DATASETS and
-# README.md. These rules are a backstop, not the mechanism: the mechanism is
-# that no code path resolves a data file against the repo any more, so a file
-# dropped here is never read even if it is never committed.
-###############################################################################
-
-# The old data tree. `data/` is now `pipelines/` and holds code only.
+# Data. All of it lives in Kaggle datasets (data_sources.py, docs/DATA.md), and no code reads a
+# data file from the repository. These rules keep one from being committed by mistake.
 data/
 /outputs/
-/kaggle-upload/
-
-# Raw / built data by type, wherever it lands.
 *.parquet
 *.pq
 *_json.zip
@@ -73,10 +62,7 @@ data/
 *.pth
 *.ckpt
 
-# Not data: the only config the repo is allowed to carry.
-!configs/*.yaml
-
-# Leftover patch and diff artefacts -- the thing that started all this.
+# Patches
 *.patch
 *.orig
 *.rej

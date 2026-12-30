@@ -108,13 +108,20 @@ def bbb_dir(required=True):
     return find_dir("bbb", "deliveries.parquet", required)
 
 
-def locate(ball_tables=True):
-    """Every file that the table of auctions (src/table.py) and the notebook read."""
-    out = {key: find_file(name) for key, name in FILES.items()}
+def home_fit_dir(required=True):
+    """How players do at grounds like each team's home, built by pipelines/build_home_fit.py."""
+    return find_dir("venue_impact_cricsheet", "player_venue_impact.parquet", required)
+
+
+def locate(built=True):
+    """
+    Every file that the table of auctions (src/table.py) and the notebooks read. built=False leaves out
+    those that kaggle_session.prepare() can build.
+    """
+    out = {key: find_file(name) for key, name in FILES.items() if built or key != "bid_increments"}
     out.update({kind: auction_template(kind) for kind in AUCTION_FILES})
-    out["venue"] = find_dir("venue_impact_cricsheet", "player_venue_impact.parquet")
-    if ball_tables:
-        out["bbb_dir"] = bbb_dir()
+    if built:
+        out["venue"], out["bbb_dir"] = home_fit_dir(), bbb_dir()
     return out
 
 

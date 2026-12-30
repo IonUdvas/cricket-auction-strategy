@@ -1,7 +1,7 @@
 """
 The facts of every auction that are announced before it: date, purse, kind. Money in lakh.
 
-A new auction is added here and nowhere else.
+A new auction is added here, and its year in data_sources.py.
 """
 
 AUCTION_DATES = {
