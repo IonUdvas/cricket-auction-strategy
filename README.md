@@ -130,19 +130,19 @@ training runs together. Nothing is held back from the training.
 
 | | | 2025 | 2026 | 2027 |
 |---|---|---|---|---|
-| Price error, mean \|log(forecast / real)\| | Our model | 0.442 | 0.640 | 0.634 |
+| Price error, mean \|log(forecast / real)\| | Our model | 0.432 | 0.635 | 0.621 |
 |  | Price-only network | 0.599 | 0.684 | 0.747 |
 |  | Base price only | 0.779 | 0.615 | 0.742 |
 |  | Mocks, followed blindly |  | 0.586 | 0.842 |
-| Range error (CRPS on log price) | Our model | 0.319 | 0.422 | 0.463 |
+| Range error (CRPS on log price) | Our model | 0.314 | 0.424 | 0.462 |
 |  | Price-only network | 0.414 | 0.487 | 0.543 |
 |  | Base price only | 0.779 | 0.615 | 0.742 |
 |  | Mocks, followed blindly |  | 0.586 | 0.842 |
-| Spearman correlation with the real prices | Our model | 0.881 | 0.701 | 0.714 |
+| Spearman correlation with the real prices | Our model | 0.883 | 0.703 | 0.719 |
 |  | Price-only network | 0.825 | 0.577 | 0.712 |
 |  | Base price only | 0.777 | 0.642 | 0.661 |
 |  | Mocks, followed blindly |  | 0.696 | 0.567 |
-| Money, forecast / real | Our model | 101% | 99% | 96% |
+| Money, forecast / real | Our model | 100% | 97% | 94% |
 |  | Price-only network | 144% | 122% | 92% |
 |  | Base price only | 28% | 32% | 24% |
 |  | Mocks, followed blindly |  | 98% | 91% |
