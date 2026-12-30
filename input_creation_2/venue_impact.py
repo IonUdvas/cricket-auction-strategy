@@ -1,8 +1,8 @@
 """
-Home-venue Impact features, read from the venue-impact feed notebook's output.
+How well a player suits the home grounds of a team, read from the venue-impact feed.
 
-The feed notebook (kept outside this repo, attached on Kaggle as a notebook
-data source) writes a folder `venue_impact/` holding, per auction:
+The feed is a folder of the inputs dataset, `venue_impact_cricsheet/`, holding
+for every auction:
 
     player_venue_impact.parquet   one row per (auction_year, role, player, venue)
     cape_match_lines.parquet      one line per CAPE player per match date
@@ -20,16 +20,12 @@ grounds.  For each row this module emits, for batting and for bowling,
     venue_{role}_is_missing    1 when he has no rows in the feed (too few
                                balls, inactive, or not matched to a CAPE name)
 
-Both numbers are measured against what everybody does at a ground.  The feed's
-`expected` is not: it includes how good the ground is for batting as such, which
-is the same for every player.  As an input that made 99% of the difference
-between two teams' batting numbers a constant of the ground, i.e. a second team
-name.  `basis: expected` brings it back, only to reproduce older runs.
+Both numbers are measured against what everybody does at a ground, so how good a ground is for
+batting as such is not in them.
 
 Home grounds are an input.  configs/home_grounds.yaml has the nominal grounds
-per franchise and season; `home_grounds_changes` (or `HomeVenueFeatures.features`
-at prediction time, without retraining) replaces them for any team, with any
-ground in the feed.
+per franchise and season; `changes` replaces them for any team with any ground
+in the feed, also in `HomeVenueFeatures.features` without training again.
 
 Missing values are 0 with the flag set, so the column set never depends on
 the data.  When the player is in the feed but none of the team's home grounds
@@ -44,10 +40,8 @@ balls bowled, runs conceded off the bat, wickets), and the CAPE name whose
 lines agree with a person's most often, by a clear margin, is that person.
 Where that finds nothing, an exact normalised match of the auction roster
 name is used.  Identity is not outcome information, so this is built over all
-dates at once, like the roster resolution in PlayerFeatureContext.
+dates at once, like the names of the players (player_inputs.Careers).
 """
-
-from __future__ import annotations
 
 import json
 import os
@@ -56,14 +50,12 @@ import unicodedata
 
 import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 import yaml
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_HOME_GROUNDS = os.path.join(REPO_ROOT, "configs", "home_grounds.yaml")
 
 ROLES = ("bat", "bowl")
-BASES = ("rating", "expected")
 ACCEPTED = ("matched", "split")
 SPLIT_LINES = 10    # matching lines under a second CAPE name that make it his too
 OWNER_RATIO = 5     # how much more evidence settles a name two people claim
@@ -85,18 +77,8 @@ def feature_columns():
 
 def load_feed(feed_dir):
     """(impact frame, match lines frame, manifest dict) from a venue_impact/ folder."""
-    path = os.path.join(feed_dir, "player_venue_impact.parquet")
-    have = pq.read_schema(path).names
-    impact = pd.read_parquet(path, columns=[
-        c for c in ("auction_year", "cutoff", "role", "player", "venue",
-                    "overall", "score", "expected", "rating", "fit")
-        if c in have])
-    if "rating" not in have:
-        print("  venue_impact: this feed has no ground-neutral rating (it was "
-              "built by an older venue-impact-feed notebook); using `overall`")
-        # Feeds built before the ground-neutral rating existed.
-        impact["rating"] = impact["overall"]
-        impact["fit"] = impact["score"] - impact["overall"]
+    impact = pd.read_parquet(os.path.join(feed_dir, "player_venue_impact.parquet"), columns=[
+        "auction_year", "cutoff", "role", "player", "venue", "rating", "fit"])
     lines = pd.read_parquet(os.path.join(feed_dir, "cape_match_lines.parquet"))
     manifest = {}
     mpath = os.path.join(feed_dir, "manifest.json")
@@ -327,7 +309,7 @@ def resolve_names(frame, person_by_player, name_by_person, cape_names):
 # Features
 # ---------------------------------------------------------------------------
 
-def build_features(frame, impact, names, homes, basis="rating"):
+def build_features(frame, impact, names, homes):
     """
     The feature frame for `frame` (rows: auction_year, team), aligned to its
     index, given each row's CAPE name in `names`.
@@ -336,17 +318,7 @@ def build_features(frame, impact, names, homes, basis="rating"):
     out = pd.DataFrame(0.0, index=frame.index, columns=cols)
     out[[f"venue_{r}_is_missing" for r in ROLES]] = 1.0
 
-    if basis not in BASES:
-        raise ValueError(f"venue_impact basis must be one of {BASES}, not {basis!r}")
-    if basis == "expected":
-        if "expected" not in impact.columns:
-            raise ValueError("basis 'expected' needs a feed with `expected`; the "
-                             "current feed notebook writes `rating` and `fit`")
-        imp = impact.assign(fit=impact["score"] - impact["overall"],
-                            home=impact["expected"], alone=impact["overall"])
-    else:
-        imp = impact.assign(home=impact["rating"] + impact["fit"],
-                            alone=impact["rating"])
+    imp = impact.assign(home=impact["rating"] + impact["fit"], alone=impact["rating"])
     keys = pd.DataFrame({"year": frame["auction_year"].astype(int).to_numpy(),
                          "team": frame["team"].astype(str).to_numpy(),
                          "player": names.to_numpy()}, index=frame.index)
@@ -407,24 +379,23 @@ class HomeVenueFeatures:
             val_df, {"RCB": {"chinnaswamy": 5, "raipur": 2}})
     """
 
-    def __init__(self, impact, name_by_player, homes, basis="rating"):
+    def __init__(self, impact, name_by_player, homes):
         self.impact = impact
         self.name_by_player = dict(name_by_player)
         self.homes = homes
-        self.basis = basis
 
     @classmethod
-    def for_frame(cls, frame, feed_dir, home_grounds=None, basis="rating"):
+    def for_frame(cls, frame, feed_dir, home_grounds=None):
         """For a frame this module has already been attached to: its players'
         CAPE names travel in attrs, so nothing is matched again."""
         names = frame.attrs.get("cape_names")
         if names is None:
-            raise ValueError("this frame was built without data.venue_impact")
+            raise ValueError("this frame has no home-venue inputs")
         homes = (home_grounds if isinstance(home_grounds, dict)
                  else load_home_grounds(home_grounds))
         impact = load_feed(feed_dir)[0]
         years = set(frame["auction_year"].astype(int))
-        return cls(impact[impact["auction_year"].isin(years)], names, homes, basis)
+        return cls(impact[impact["auction_year"].isin(years)], names, homes)
 
     def grounds(self, season):
         """The ground names that can be used for `season`."""
@@ -451,66 +422,31 @@ class HomeVenueFeatures:
         self.check(changes, sorted(set(frame["auction_year"].astype(int))))
         names = frame["playerId"].map(self.name_by_player)
         return build_features(frame, self.impact, names,
-                              change_home_grounds(self.homes, changes), self.basis)
+                              change_home_grounds(self.homes, changes))
 
 
-def attach_venue_impact(frames, feed_dir, deliveries, person_by_player,
-                        auction_dates, home_grounds=None, verbose=True,
-                        home_grounds_changes=None, basis="rating"):
+def home_venue_inputs(rows, feed_dir, deliveries, person_by_player, auction_dates, home_grounds=None, changes=None):
     """
-    Add the venue-impact columns to every frame in `frames` and extend each
-    one's attrs["player_feature_columns"].  Returns (frames, bridge report).
+    (the six columns of feature_columns() for `rows`, {playerId: name in the feed}).
 
-    All frames are resolved together so a player maps to one CAPE name in
-    every split.
+    rows: playerId, playerName, team, auction_year. home_grounds: the path of the table or the
+    table itself. changes: other grounds for some teams (change_home_grounds).
     """
     impact, cape_lines, manifest = load_feed(feed_dir)
-    years = pd.concat([f["auction_year"] for f in frames]).astype(int).unique()
+    years = rows["auction_year"].astype(int).unique()
     check_cutoffs(impact, auction_dates, years)
     impact = impact[impact["auction_year"].isin(years)]
 
-    persons = set(v for v in (person_by_player or {}).values() if v is not None)
-    cs_lines = cricsheet_match_lines(deliveries, persons)
-    b = bridge(cape_lines, cs_lines)
+    b = bridge(cape_lines, cricsheet_match_lines(deliveries, set(person_by_player.values())))
     ok = b["status"].isin(ACCEPTED)
-    name_by_person = dict(zip(b.loc[ok, "person_id"], b.loc[ok, "cape_name"]))
     split = b.loc[b["status"] == "split", "cape_name"].tolist()
     if split:
-        print(f"  venue_impact: {len(split)} players have their record under two "
-              f"CAPE names, only the fuller is used: {', '.join(split[:8])}. Add "
-              f"them to PLAYER_ALIASES in the feed notebook.")
-
-    homes = (home_grounds if isinstance(home_grounds, dict)
-             else load_home_grounds(home_grounds))
-    combined = pd.concat([f[["playerId", "playerName", "team", "auction_year"]]
-                          for f in frames], ignore_index=True)
-    names, report = resolve_names(combined, person_by_player, name_by_person,
+        print(f"  home venue: {len(split)} players have their record under two names, only the fuller is used: "
+              f"{', '.join(split[:8])}")
+    names, report = resolve_names(rows, person_by_player, dict(zip(b.loc[ok, "person_id"], b.loc[ok, "cape_name"])),
                                   impact["player"].unique())
-    if verbose:
-        built = manifest.get("built", "?")
-        print(f"  venue_impact: feed built {built}; {report['players']} players, "
-              f"{report['via_bridge']} by match lines, {report['via_name']} by "
-              f"exact name, {report['unmatched']} unmatched")
-    cape_names = {p: n for p, n in zip(combined["playerId"], names) if pd.notna(n)}
-    feats = HomeVenueFeatures(impact, cape_names, homes, basis).features(
-        combined, home_grounds_changes)
-
-    cols = feature_columns()
-    out, start = [], 0
-    for f in frames:
-        part = feats.iloc[start:start + len(f)].reset_index(drop=True)
-        start += len(f)
-        attrs = dict(f.attrs)
-        g = pd.concat([f.reset_index(drop=True).drop(columns=cols, errors="ignore"),
-                       part], axis=1)
-        g.attrs = attrs
-        g.attrs["player_feature_columns"] = (
-            [c for c in attrs.get("player_feature_columns", []) if c not in cols]
-            + cols)
-        g.attrs["cape_names"] = cape_names
-        out.append(g)
-    if verbose:
-        for role in ROLES:
-            miss = feats[f"venue_{role}_is_missing"].mean()
-            print(f"  venue_impact: {role} missing on {miss:.1%} of rows")
-    return out, {"bridge": b, "names": report}
+    print(f"  home venue: feed built {manifest.get('built', '?')}; {report['players']} players, {report['via_bridge']} "
+          f"found by match lines, {report['via_name']} by exact name, {report['unmatched']} not found")
+    cape_names = {p: n for p, n in zip(rows["playerId"], names) if pd.notna(n)}
+    homes = home_grounds if isinstance(home_grounds, dict) else load_home_grounds(home_grounds)
+    return HomeVenueFeatures(impact, cape_names, homes).features(rows, changes), cape_names

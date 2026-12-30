@@ -1,10 +1,4 @@
-"""
-Tests for input_creation_2/venue_impact.py, on synthetic data.
-
-Torch-free and data-free. Run with:
-
-    python -m tests.test_venue_impact
-"""
+"""The home-ground numbers of a player for each team (input_creation_2/venue_impact.py)."""
 
 import json
 import os
@@ -195,7 +189,7 @@ def test_resolve_names_bridge_then_exact_name():
     assert (rep["via_bridge"], rep["via_name"], rep["unmatched"]) == (1, 1, 1)
 
 
-def test_attach_end_to_end_keeps_attrs_and_splits():
+def test_from_the_files_to_the_columns():
     impact = _impact().assign(edge=0.0)
     cape = pd.DataFrame([("Spinner One", "2024-04-01", 0, 0, 3, 5, 1),
                          ("Spinner One", "2024-04-05", 0, 0, 2, 6, 1)],
@@ -210,27 +204,17 @@ def test_attach_end_to_end_keeps_attrs_and_splits():
         cape.to_parquet(os.path.join(tmp, "cape_match_lines.parquet"))
         with open(os.path.join(tmp, "manifest.json"), "w") as fh:
             json.dump({"built": "test"}, fh)
-        f = _frame()
-        train, val = f.iloc[:3].copy(), f.iloc[3:].copy()
-        for g in (train, val):
-            g.attrs["player_feature_columns"] = ["bat_runs"]
-        (tr, va), rep = vi.attach_venue_impact(
-            [train, val], tmp, d, {1: "p1"},
-            {2024: "2023-12-19", 2025: "2024-11-24"}, home_grounds=None, verbose=False)
-        hv = vi.HomeVenueFeatures.for_frame(tr, tmp)
-    assert rep["names"]["via_bridge"] == 1
-    assert len(tr) == 3 and len(va) == 3
-    for g in (tr, va):
-        assert g.attrs["player_feature_columns"] == ["bat_runs"] + vi.feature_columns()
-        assert g.attrs["cape_names"] == {1: "Spinner One", 2: "Batter Two"}
+        out, names = vi.home_venue_inputs(_frame(), tmp, d, {1: "p1"}, {2024: "2023-12-19", 2025: "2024-11-24"})
+        moved, _ = vi.home_venue_inputs(_frame(), tmp, d, {1: "p1"}, {2024: "2023-12-19", 2025: "2024-11-24"},
+                                        changes={"CSK": {"wankhede": 1}})
+    assert list(out) == vi.feature_columns() and len(out) == 6
+    assert names == {1: "Spinner One", 2: "Batter Two"}          # one by his match lines, one by his name
     # shipped yaml: CSK -> Chepauk
-    assert np.isclose(tr.loc[0, "venue_bowl_impact_home"], 0.48)
-
-    # changing the home grounds afterwards moves only that team's rows
-    pd.testing.assert_frame_equal(hv.features(tr), tr[vi.feature_columns()])
-    after = hv.features(tr, {"CSK": {"wankhede": 1}})
-    assert np.isclose(after.loc[0, "venue_bowl_impact_home"], 0.23)
-    pd.testing.assert_frame_equal(after[1:], tr[vi.feature_columns()][1:])
+    assert np.isclose(out.loc[0, "venue_bowl_impact_home"], 0.48)
+    # another home ground moves the rows of that team only
+    assert np.isclose(moved.loc[0, "venue_bowl_impact_home"], 0.23)
+    others = _frame()["team"] != "CSK"
+    pd.testing.assert_frame_equal(moved[others], out[others])
 
 
 def test_same_ground_effect_for_everyone_does_not_reach_the_input():
@@ -244,14 +228,8 @@ def test_same_ground_effect_for_everyone_does_not_reach_the_input():
     f = pd.DataFrame({"playerId": [2, 2], "team": ["CSK", "MI"],
                       "auction_year": [2024, 2024]})
     names = pd.Series(["Batter Two"] * 2)
-    new = vi.build_features(f, imp, names, HOMES)["venue_bat_impact_home"]
-    old = vi.build_features(f, imp, names, HOMES, basis="expected")["venue_bat_impact_home"]
-    assert np.isclose(new[0], new[1]) and np.isclose(old[1] - old[0], 0.8)
-    try:
-        vi.build_features(f, imp, names, HOMES, basis="score")
-    except ValueError:
-        return
-    raise AssertionError("an unknown basis must raise")
+    got = vi.build_features(f, imp, names, HOMES)["venue_bat_impact_home"]
+    assert np.isclose(got[0], got[1])
 
 
 def test_change_home_grounds():
@@ -279,13 +257,3 @@ def test_a_ground_that_is_not_in_the_feed_is_refused_not_ignored():
         assert "atlantis" in str(err)
         return
     raise AssertionError("must raise")
-
-
-if __name__ == "__main__":
-    n = 0
-    for name, fn in sorted(globals().items()):
-        if name.startswith("test_") and callable(fn):
-            fn()
-            n += 1
-            print(f"ok  {name}")
-    print(f"{n} passed")

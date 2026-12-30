@@ -1,68 +1,30 @@
 """
-Archetype-resolved team and auction state.
+The roles of the players, and what they say about a team and an auction.
 
-What changed and why
---------------------
-The replay engine used to carry three role counters per team --
-batters_bought, bowlers_bought, allrounders_bought -- and three matching
-remaining-pool counters.  Those are the wrong granularity for an IPL auction.
-A team that has bought three batters has not thereby solved its batting: if
-all three open, it still has nobody to finish, and it will bid on a finisher
-like a team with no batters at all.  The same collapse hides the difference
-between a left-arm quick and a fourth right-arm seamer, which is most of what
-an IPL squad is actually assembled around.
-
-So roles are replaced by the archetype tags already curated in
-player_archetypes.csv, split the way squads are actually built:
+A squad is built out of roles and not out of "batters" and "bowlers": a team with three openers
+still has nobody to finish. The twelve roles come from the archetype table:
 
     batting order   opener, top_order, middle_order, finisher
-    bowling type    right_arm_pace, left_arm_pace, finger_spin, wrist_spin
+    bowling         right_arm_pace, left_arm_pace, finger_spin, wrist_spin
     all-rounders    batting_allrounder, bowling_allrounder
     keeper          wicketkeeper
+    none of these   untagged
 
-Three facts about that table drive the whole design of this module, and each
-one breaks a natural-looking implementation:
+A player can have several roles (183 of 808 have two in the batting order), and a team that buys
+him has one more player in each of them. So the counts say how well a role is covered, and they do
+not add up to the size of the squad. Players without a role count as `untagged`, so that the
+players still to come always add up. Right-arm and left-arm pace are made from the table's
+columns pace, RA and LA; every pace bowler has exactly one arm, and this is checked.
 
-1. **The tags are multi-label, not a partition.**  183 of 808 players carry
-   two batting-order tags; a top-order batter who also finishes is genuinely
-   both.  So a bought player increments *every* archetype he carries, and the
-   archetype counts do not sum to the squad size.  That is correct: these
-   count role *coverage*, not bodies.  Anything that treats them as a
-   partition -- a softmax, a "primary archetype", a sum check against
-   players_bought -- is wrong about the cricket.
+ARCHETYPE_TARGETS says how many players of each role a squad wants. From it
 
-2. **178 of 808 players (22%) carry no role tag at all.**  Uncapped domestic
-   players mostly arrive untagged.  They are given an explicit `untagged`
-   archetype rather than being dropped, because dropping them makes the
-   remaining-pool counts disagree with players_remaining, and a silent
-   disagreement between two counters that should reconcile is the kind of bug
-   that is found six weeks later in a model that was quietly mispriced.
+    supply     players still to come with the role
+    demand     teams that hold fewer than they want and can still buy
+    scarcity   demand / supply
 
-3. **`right_arm_pace` and `left_arm_pace` are derived, not stored.**  The
-   table has `pace`, `RA` and `LA` separately.  Every paced player has
-   exactly one arm set (205 RA, 56 LA, 0 neither), so the conjunction is
-   safe -- but it is asserted rather than assumed.
-
-Supply and demand
------------------
-`ARCHETYPE_TARGETS` says how many players of each archetype a squad wants.
-It is a modelling assumption, not a fact, and it is the one number in here
-worth sweeping: it sets `demand` and therefore every scarcity feature.
-
-    supply(A)    players left in the pool carrying A
-    demand(A)    teams that still want A (bought < target) and can still
-                 act on that want (a slot free, and purse above the base
-                 price of the cheapest remaining A)
-    scarcity(A)  demand / supply, high when a tag is running out
-
-The archetype-focused block narrows all of that to the player under the
-hammer.  He carries a variable number of tags, so his own counts cannot be
-emitted directly without a ragged feature vector; they are reduced to fixed
-width by taking min/mean/max across his own tag set, plus counts of the
-players who could substitute for him and the teams who might want him.
+The focus_* columns give these for the roles of the player called. He can have several, so they
+are the smallest, largest and average over his roles.
 """
-
-from __future__ import annotations
 
 import numpy as np
 import pandas as pd
@@ -324,26 +286,3 @@ def focus_features(player_archetypes, team_counts, pool_counts, demand_counts,
         f"{prefix}team_wants_any": int(any(n > 0 for n in needed)),
     }
     return out
-
-
-def interested_teams(player_archetypes, team_states, targets=None,
-                     slots_key="remaining_slots"):
-    """Teams with a free slot that are still short of one of his archetypes."""
-    targets = targets or ARCHETYPE_TARGETS
-    own = [a for a in player_archetypes if a in set(ARCHETYPES)] or ["untagged"]
-    n = 0
-    for state in team_states.values():
-        if state.get(slots_key, 0) <= 0:
-            continue
-        if any(state.get(f"{a}_bought", 0) < int(targets.get(a, 0)) for a in own):
-            n += 1
-    return n
-
-
-def feature_names(targets=None):
-    """The full column vocabulary this module can emit, for attrs bookkeeping."""
-    team = [f"{a}_{k}" for a in ARCHETYPES for k in ("bought", "needed")]
-    auction = [f"{a}_remaining" for a in ARCHETYPES]
-    focus = sorted(focus_features(
-        ["untagged"], {}, {}, {}, [], pd.DataFrame(index=[]), targets).keys())
-    return {"team": team, "auction": auction, "focus": focus}

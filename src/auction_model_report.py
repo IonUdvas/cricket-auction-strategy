@@ -4,24 +4,25 @@ src/auction_model_run.py. A forecast is a pair (players, teams): one row per pla
 with chances and prices (lakh), and one per player and team with that team's
 chance to raise a hand and to buy.
 """
-from __future__ import annotations
-
 import pickle
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from input_creation_2.seasons import MEGA_AUCTIONS as MEGA
+from valuation_model.mock_prices import attach_mock_prices, load_mock_prices
 from valuation_model.war_forecast import SIGMA, TAU, distributions, forecast, mock_miss, pool, table
 from valuation_model.war_push import push_size
 
-MEGA = (2018, 2022, 2025)
 KEY = ["auction_year", "auction_order"]
 
 
 def load_fits(folder):
     """{(auction, seed): result of auction_model.train}."""
-    fits = (pickle.loads(p.read_bytes()) for p in sorted((Path(folder) / "fits").glob("*.pkl")))
+    fits = [pickle.loads(p.read_bytes()) for p in sorted((Path(folder) / "fits").glob("*.pkl"))]
+    for f in fits:
+        f["teams"].attrs = {}                    # notes of the training that pandas would copy with every step
     return {f["job"]: f for f in fits}
 
 
@@ -36,11 +37,13 @@ def real_of(teams):
     return r
 
 
-def forecast_all(fits, years, mocks=None, draws=1000):
+def forecast_all(fits, years, *, increments, mocks=None, draws=1000, keep=None):
     """
     (players, teams) of every auction in `years`, the training runs (seeds) put
-    together with the same weight. mocks: {(year, lot): mock price in lakh};
-    how far to trust them is learned from the auctions before.
+    together with the same weight. increments: the bid steps of every auction
+    (bid_increments.load_increment_table); every price is moved to the nearest bid.
+    mocks: {(year, lot): mock price in lakh}; how far to trust them is learned from the auctions before. keep: a dict that gets the
+    simulated auctions themselves, {(year, lot): (base price, log(price / base price) or nan, hands)}.
     """
     players, teams, seen = [], [], []
     for year in years:
@@ -51,8 +54,10 @@ def forecast_all(fits, years, mocks=None, draws=1000):
         if mocks and seen:
             past = pd.concat(seen)
             miss = mock_miss([mocks.get(k, np.nan) for k in zip(past["auction_year"], past["auction_order"])], past["paid"].fillna(past["base"]))
-        t, samples = pool([forecast(f["teams"], f["numbers"], MEGA, draws, seed=n, mocks=mocks, miss=miss) for n, f in enumerate(runs)])
+        t, samples = pool([forecast(f["teams"], f["numbers"], increments, draws, seed=n, mocks=mocks, miss=miss) for n, f in enumerate(runs)])
         real = real_of(runs[0]["teams"])
+        if keep is not None:
+            keep.update(samples)
         p = real.merge(table(samples).drop(columns="base"), on=KEY, how="left", validate="1:1")
         nobody = p["chance_sold"].isna()                       # no team could bid
         p["chance_sold"], p["chance_war"] = p["chance_sold"].fillna(0.0), p["chance_war"].fillna(0.0)
@@ -106,6 +111,112 @@ def sold_or_not(p):
             "log loss": -np.log(np.where(sold, c, 1 - c)).mean()}
 
 
+OUTCOMES = ["unsold", "base price", "war"]
+
+
+def outcome(p):
+    """(real, forecast) of every player, 0 unsold, 1 sold at the base price, 2 a war. The forecast is the likeliest of the three."""
+    sold, war = p["chance_sold"].to_numpy(float), p["chance_war"].to_numpy(float)
+    ours = np.column_stack([1 - sold, sold * (1 - war), sold * war]).argmax(axis=1)
+    paid, base = p["paid"].to_numpy(float), p["base"].to_numpy(float)
+    return np.where(np.isnan(paid), 0, np.where(paid > base * 1.0001, 2, 1)), ours
+
+
+def confusion(p):
+    """Players of every auction by what really happened (rows) and what was forecast (columns)."""
+    out = {}
+    for year, g in p.groupby("auction_year"):
+        real, ours = outcome(g)
+        out[year] = pd.DataFrame([[((real == i) & (ours == j)).sum() for j in range(3)] for i in range(3)],
+                                 index=pd.Index(OUTCOMES, name="real"), columns=pd.Index(OUTCOMES, name="forecast"))
+    return pd.concat(out, names=["auction"])
+
+
+def follow_mocks(p, mock_list, years=(2026, 2027)):
+    """
+    The mock auctions taken as the forecast. mock_list: one row per player and mock with
+    auction_year, player, mock_price_lakh (empty when that mock did not sell him). A player is
+    sold if any mock sold him, at the geometric mean of his mock prices; every other player of
+    the auction is unsold in the mocks, and where he was really sold his base price stands in.
+    """
+    q = p[p["auction_year"].isin(years)].reset_index(drop=True)
+    mock = attach_mock_prices(q[["auction_year", "player"]], load_mock_prices(mock_list), name="player")["mock_price"].to_numpy(float)
+    base, sold = q["base"].to_numpy(float), np.isfinite(mock)
+    price = np.where(sold, np.maximum(np.nan_to_num(mock), base), base)
+    return q.assign(chance_sold=sold.astype(float), chance_war=(price > base * 1.0001).astype(float), typical=price, expected=price, low=price, high=price,
+                    chance_ten_crore=(price >= 999.99).astype(float), price_in_a_war=price, range_error=np.abs(np.log(q["paid"].astype(float) / price)))
+
+
+def next_to_each_other(versions, years):
+    """One row per auction and method: how near its prices are. versions: {name: players}."""
+    out = {}
+    for name, p in versions.items():
+        for y in years:
+            s = p[(p["auction_year"] == y) & p["paid"].notna()]
+            if len(s):
+                out[y, name] = {"sold players": len(s), "price error": np.abs(np.log(s["typical"] / s["paid"])).mean(), "range error": s["range_error"].mean(),
+                                "Spearman": s["expected"].corr(s["paid"], method="spearman"), "money, forecast / real": s["expected"].sum() / s["paid"].sum(),
+                                "10 crore sales, forecast": s["chance_ten_crore"].sum(), "10 crore sales, real": (s["paid"] >= 999.99).sum()}
+    return pd.DataFrame(out).T.sort_index(level=0, sort_remaining=False)
+
+
+def difference(p, q, parts, draws=2000):
+    """
+    Forecast p minus forecast q on the same sold players, with the 95% interval of the difference
+    when the players of every auction are drawn again at random. parts: {name: auctions}.
+    """
+    from scipy.stats import rankdata
+    rng, need = np.random.default_rng(0), ["typical", "expected", "range_error", "paid"]
+    both = p[p["paid"].notna()][[*KEY, *need]].merge(q[[*KEY, *need]], on=KEY, suffixes=("", "_q"), validate="1:1")
+    off = lambda d, end: np.abs(np.log(d["typical" + end] / d["paid"])).to_numpy(float)
+    rank = lambda a, b: np.corrcoef(rankdata(a), rankdata(b))[0, 1]
+    out = {}
+    for name, years in parts.items():
+        d = [both[both["auction_year"] == y] for y in years]
+        gaps = {"price error": [off(x, "") - off(x, "_q") for x in d], "range error": [(x["range_error"] - x["range_error_q"]).to_numpy(float) for x in d]}
+        ranks = [(x["expected"].to_numpy(float), x["expected_q"].to_numpy(float), x["paid"].to_numpy(float)) for x in d]
+        spearman = lambda pick: np.mean([rank(a[i], r[i]) - rank(b[i], r[i]) for a, b, r in ranks for i in [pick(len(r))]])
+        again = lambda n: rng.integers(0, n, n)
+        value = {k: (np.concatenate(g).mean(), [np.concatenate([x[again(len(x))] for x in g]).mean() for _ in range(draws)]) for k, g in gaps.items()}
+        value["Spearman"] = (spearman(np.arange), [spearman(again) for _ in range(draws // 4)])
+        out[name] = {k: {"difference": v, "low": np.quantile(x, 0.025), "high": np.quantile(x, 0.975)} for k, (v, x) in value.items()}
+    return pd.concat({k: pd.DataFrame(v).T for k, v in out.items()})
+
+
+def looks_real(p, samples):
+    """Simulated auctions next to the real one: how players go, how many teams fight, and how the prices spread (crore)."""
+    out = {}
+    for year, g in p.groupby("auction_year"):
+        keys = [k for k in zip(g["auction_year"], g["auction_order"]) if k in samples]
+        price = np.array([samples[k][0] * np.exp(samples[k][1]) / 100 for k in keys])               # (players, simulated auctions)
+        hands = np.array([samples[k][2] for k in keys])
+        real, _ = outcome(g)
+        paid, war = g["paid"].dropna() / 100, hands > 0
+        rows = {"players unsold": ((len(g) - np.isfinite(price).sum(axis=0)), (real == 0).sum()), "players sold at the base price": ((np.isfinite(price) & ~war).sum(axis=0), (real == 1).sum()),
+                "players in a war": (war.sum(axis=0), (real == 2).sum()), "teams that raise a hand in a war": (np.where(war, hands, 0).sum(axis=0) / np.maximum(war.sum(axis=0), 1), g.loc[real == 2, "real_hands"].mean()),
+                "money spent": (np.nansum(price, axis=0), paid.sum())}
+        for name, q in (("median price", 0.5), ("price, 75th percentile", 0.75), ("price, 90th percentile", 0.9), ("dearest player", 1.0)):
+            rows[name] = (np.nanquantile(price, q, axis=0), paid.quantile(q))
+        out[year] = pd.DataFrame({k: {"simulated": np.mean(a), "low": np.quantile(a, 0.1), "high": np.quantile(a, 0.9), "real": b} for k, (a, b) in rows.items()}).T
+    return pd.concat(out, axis=1)
+
+
+def spending(p, t):
+    """What every team spends, forecast and real, in crore. Purses and squads are the real ones at every player."""
+    t = t.assign(paid=t["auctionPrice"].astype(float).where(t["winner"].astype(bool), 0.0))
+    return (t.groupby(["auction_year", "team"]).agg(forecast=("pays", "sum"), real=("paid", "sum")) / 100).unstack("auction_year").swaplevel(axis=1).sort_index(axis=1, sort_remaining=False)
+
+
+def calibration(p, edges=(0, 0.2, 0.4, 0.6, 0.8, 1.0)):
+    """Of the players given a chance of so much, how many were really sold, and how many of the sold ones really had a war."""
+    s = p[p["paid"].notna()]
+    out = {}
+    for what, chance, real in (("sold", p["chance_sold"], p["paid"].notna()), ("war, if sold", s["chance_war"], s["paid"] > s["base"] * 1.0001)):
+        d = pd.DataFrame({"chance given": chance.astype(float), "really happened": real.astype(float)})
+        out[what] = d.groupby(pd.cut(d["chance given"], edges, include_lowest=True), observed=True).agg(**{"players": ("chance given", "size"), "chance given": ("chance given", "mean"), "really happened": ("really happened", "mean")}).rename_axis("chance")
+    return pd.concat(out)
+
+
 def prices(p):
     s = p[p["paid"].notna()]
     war = s["paid"] > s["base"] * 1.0001
@@ -118,7 +229,7 @@ def prices(p):
 
 def teams_right(p, t):
     """Who raises a hand and who buys."""
-    t = t.assign(bid=t["observation_type"].isin(["interval", "right"]), bought=t["winner"].astype(bool))
+    t = t.copy().assign(bid=t["observation_type"].isin(["interval", "right"]), bought=t["winner"].astype(bool))
     t = t.merge(p[[*KEY, "paid", "chance_sold"]], on=KEY)
     g = t.groupby(KEY)
     t["place"], t["place_buys"], t["n"] = g["chance_hand"].rank(ascending=False, method="first"), g["chance_buys"].rank(ascending=False, method="first"), g["team"].transform("size")
@@ -164,13 +275,13 @@ def learned(fits):
         rows.append({"auction": year, "a": n["a"], "b": n["b"], "c mini": n["c"]["mini"], "c mega": n["c"]["mega"],
                      "push at 2 hands": size(2), "at 3": size(3), "at 5": size(5), "extra for a war, base 20 lakh": extra(20), "50 lakh": extra(50), "1 crore": extra(100), "2 crore": extra(200),
                      "1 crore, first player": extra(100, 0.0), "1 crore, last player": extra(100, 1.0), "keen": n["keen"], "plan share, mini": n["f"]["mini"], "plan share, mega": n["f"]["mega"],
-                     **{f"need: {k[5:]}": v for k, v in f["needs"].items()}, "bid loss, new auction": f["history"]["bid loss, new auction"].iloc[-1]})
+                     "bid loss, new auction": f["history"]["bid loss, new auction"].iloc[-1]})
     return pd.DataFrame(rows).groupby("auction").mean()
 
 
 def venue(fits):
-    """What the home-ground numbers do, first training run of every auction."""
-    rows = {y: f["venue"] for (y, s), f in fits.items() if s == 0 and f["venue"]}
+    """What the home-ground numbers do, in the first training run of every auction that was saved with them."""
+    rows = {y: fits[y, s]["venue"] for y, s in sorted(fits, reverse=True) if fits[y, s].get("venue")}
     return pd.DataFrame(rows).T.sort_index()
 
 

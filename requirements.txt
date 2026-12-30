@@ -1,0 +1,15 @@
+numpy
+pandas
+pyarrow
+pyyaml
+torch
+tqdm
+
+# the notebook and the tests
+ipython
+matplotlib
+scipy
+pytest
+
+# pipelines/scrape_debuts.py
+requests

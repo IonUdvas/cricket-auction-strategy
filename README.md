@@ -6,83 +6,99 @@ player and every team it gives a distribution of how high the team would bid,
 and from these the chance that he is sold, the chance of a bidding war, and the
 price.
 
-**This repository contains no data.** Every byte lives in a Kaggle Dataset, and
-no code path resolves a data file against the repo, so a file dropped into the
-working tree is never read even if it is never committed. `data_sources.py` is
-the only module that knows where anything is.
-
----
+The repository holds code only. The data are two Kaggle datasets, listed below.
 
 ## The model
 
-For player *i* and team *j*, in the order in which things happen:
+For player *i* and team *j*, in the order in which things happen. The symbols are those of the
+paper.
 
 **1. Value.** What he is worth to the team.
 
 ```
 log v_ij = m_ij + a_i + e_ij        a_i  ~ N(0, tau_i^2)      what all teams see in him together
                                     e_ij ~ N(0, sigma_ij^2)   the team's own opinion
-m_ij = mu_ij + b1 * n / (1 + n) + b2 * (overseas places used) / 8
+m_ij = mu_ij + log phi_ij
 ```
 
-`mu_ij` and `sigma_ij` come from a neural network that sees the player (record,
-form, roles, age, last salary, base price, how he fits the team's home grounds)
-and the team. `tau_i` comes from a second small network that never sees the
-team. `n` is how many players the team is short of in his role; the `b2` term
-counts for overseas players only (`valuation_model/state_formula.py`).
+`mu_ij` and `sigma_ij` come from the network NN_v, which sees the player (record, form, roles, age,
+last salary, base price, how he suits the team's home grounds) and the team. `tau_i` comes from
+NN_tau, which never sees the team. `phi_ij` comes from NN_phi, which sees eight indices of the
+team's squad and of the auction at that moment (`valuation_model/scarcity.py`):
 
-**2. Limit.** Where the team should stop. A reinforcement learning agent
-practises whole auctions with its purse, places and needs, and learns the price
-at which buying a player and passing on him are worth the same
-(`valuation_model/bidding_agent.py`). Real teams follow this plan in part:
+| Index | |
+|---|---|
+| own need | players of his role the team is short of |
+| cover | players it already holds in his role |
+| other needs | places it is short of in all roles together |
+| room | places left in the squad |
+| overseas | share of the 8 overseas places used, 0 for an Indian player |
+| demand | teams that still need his role |
+| scarcity | teams that need his role / players as good as him still to come |
+| stage | players still to come |
+
+A role is short when the team holds fewer players of it than a fixed target squad
+(`ARCHETYPE_TARGETS` in `input_creation_2/archetypes.py`). In the scarcity index a player still to
+come counts `min(1, his value / the value of the player called)`.
+
+**2. Limit.** Where the team should stop. A reinforcement learning agent practises whole auctions
+with its purse, places and needs, and learns the price at which buying a player and passing on him
+are worth the same (`valuation_model/bidding_agent.py`). Real teams follow this plan in part:
 
 ```
-log v = log limit + f * log(value the plan needs at that price / that price)
+log v = log c + f_k * log(value the plan needs at price c / c)
 ```
 
-`f` is learned from the bids, one number for mini and one for mega auctions. A
-limit never passes the most the team can pay.
+`c` is the limit and `f_k` is learned from the bids, one number for mini and one for mega auctions.
+A limit never passes the most the team can pay. Money left at the end counts half as much as money
+spent on a player (`agent.money_weight: 0.5`), because it can still be used later but adds nothing
+to the squad being built now. Values from 0.1 to 1 give nearly the same prices, with differences no
+larger than chance.
 
-**3. War or base price.** A team fights only if its limit is above an adaptive
-threshold:
+**3. War or base price.** A team fights only if its limit is above a threshold that adapts to the
+base price `b` and to `delta`, which runs from 0 at the first player to 1 at the last:
 
 ```
-base * (1 + p * (1 crore / base)^g * exp(h * (done - 1/2)))
+b * (1 + theta_0 * (1 crore / b)^gamma * exp(eta * (delta - 1/2)))
 ```
 
-`done` runs from 0 at the first player to 1 at the last, so the threshold
-adapts to the base price and to the stage of the auction. `p`, `g` and `h` are
-learned again before every auction. With two or more teams above it there is a
-war; with one or none he goes at the base price; if no limit reaches the base
-price he is unsold.
+With two or more teams above it there is a war. With one or none he goes at the base price, and if
+no limit reaches the base price he is unsold.
 
-**4. Hands.** Teams speak one after the other, and keener teams tend to speak
-sooner. A team raises a hand if its limit is above the price so far.
+**4. Hands.** Teams speak one after the other, and keener teams tend to speak sooner (`kappa`). A
+team raises a hand if its limit is above the price so far. `H` is the number of hands.
 
-**5. Push.** In a war every team goes past its limit by `a + c x / (b + x)`,
-where `x` is the number of hands minus one. `c` is one number for mini and one
-for mega auctions. The push acts on how much of its room above the threshold a
-team uses, so a pushed limit never passes what the team can pay
+**5. Push.** In a war every team goes past its limit, further the more hands there are:
+
+```
+pi(H) = pi_0 + pi_max * (H - 1) / (pi_half + H - 1)
+```
+
+`pi_max` is one number for mini and one for mega auctions. The push acts on how much of its room
+above the threshold a team uses, so a pushed limit never passes what the team can pay
 (`valuation_model/war_push.py`).
 
-**6. Price.** The second-highest pushed limit.
+**6. Price.** The second-highest pushed limit, moved to the nearest bid the auction allows
+(`input_creation_2/bid_increments.py`).
 
-A forecast plays each player's auction many times and reads the chances, the
-price range and each team's distribution off these simulated auctions
-(`valuation_model/war_forecast.py`).
+A forecast plays each player's auction many times and reads the chances, the price range and each
+team's distribution off these simulated auctions (`valuation_model/war_forecast.py`).
 
 ### Training
 
-Everything is learned from the auctions before the one that is forecast, by the
-likelihood of the recorded bids. The real bids of a war already contain the
-push, so it is taken out before a value is read from them. The parts are learned
-in the order in which they happen (`src/auction_model.py`):
+Everything is learned from the auctions before the one that is forecast, by the likelihood of the
+recorded bids. The bids of a war already contain the push, so it is taken out before a value is
+read from them. The parts are learned in the order in which they happen (`src/auction_model.py`):
 
 1. a first fit of the values
-2. the agent learns its plan by practising auctions with those values, in which
-   rivals fight wars by the same rules
-3. `f`, from the bids as they stand
-4. the final values with `a`, `b` and `c`, and then the threshold
+2. the agent learns its plan by practising auctions with those values, in which rivals fight wars
+   by the same rules
+3. the scarcity index, with values from networks that did not see the auction in question
+4. `f_k`, from the bids as they stand
+5. the final values with the push, and then the threshold
+
+Saved models carry the numbers of steps 3 to 5 under short names: `a`, `b`, `c` are pi_0, pi_half
+and pi_max, `p`, `g`, `h` are theta_0, gamma and eta, `keen` is kappa, `f` is f_k.
 
 ### Extension: mock-auction prices
 
@@ -99,222 +115,127 @@ auctions. It is optional: a player without a mock price keeps his forecast.
 
 ### Results
 
-Six auctions, each forecast from the ones before it:
+Each auction is forecast by models trained on all the auctions before it, five
+training runs together. Nothing is held back from the training.
 
-| | Mini (2023, 24, 26, 27) | base price only | Mega (2022, 25) | base price only |
+| | | 2025 | 2026 | 2027 |
 |---|---|---|---|---|
-| Spearman correlation with the real prices | 0.691 | 0.680 | 0.864 | 0.755 |
-| Price error, mean \|log(ours / real)\| | 0.670 | 0.679 | 0.511 | 0.802 |
-| Range error (CRPS on log price) | 0.455 | 0.679 | 0.352 | 0.802 |
-| Money, ours / real | 88% | 27% | 90% | 28% |
+| Price error, mean \|log(forecast / real)\| | Our model | 0.432 | 0.635 | 0.621 |
+|  | Price-only network | 0.599 | 0.684 | 0.747 |
+|  | Base price only | 0.779 | 0.615 | 0.742 |
+|  | Mocks, followed blindly |  | 0.586 | 0.842 |
+| Range error (CRPS on log price) | Our model | 0.314 | 0.424 | 0.462 |
+|  | Price-only network | 0.414 | 0.487 | 0.543 |
+|  | Base price only | 0.779 | 0.615 | 0.742 |
+|  | Mocks, followed blindly |  | 0.586 | 0.842 |
+| Spearman correlation with the real prices | Our model | 0.883 | 0.703 | 0.719 |
+|  | Price-only network | 0.825 | 0.577 | 0.712 |
+|  | Base price only | 0.777 | 0.642 | 0.661 |
+|  | Mocks, followed blindly |  | 0.696 | 0.567 |
+| Money, forecast / real | Our model | 100% | 97% | 94% |
+|  | Price-only network | 144% | 122% | 92% |
+|  | Base price only | 28% | 32% | 24% |
+|  | Mocks, followed blindly |  | 98% | 91% |
 
-In mini auctions the typical price and the ranking are level with the base
-price; the gain there is in the range, the money and the wars. All results,
-the learned numbers and the limitations: [docs/RESULTS.md](docs/RESULTS.md).
+The price-only network is a standard regression from the player's own facts and
+previous prices. The mocks are the published mock auctions taken as the
+forecast; the press lists for 2025 are not complete enough to compare. Where
+the model is right and wrong, what drives a value, which teams it finds alike,
+the appendix with 2022 to 2024 and the limitations:
+[docs/RESULTS.md](docs/RESULTS.md).
 
----
-
-## Reproducing the results
-
-[notebooks/auction_model.ipynb](notebooks/auction_model.ipynb) runs everything
-from the raw data: it builds the table, trains the model for each auction and
-writes every result. On Kaggle, attach the two required datasets below, switch
-the internet on, and choose **Save Version → Save & Run All**.
-
-With the table already built (`src.training.prepare_holdout_data`), one fit is
+## Running it
 
 ```
-python -m src.auction_model_run <folder> <auction> <seed> <steps>
+pip install -r requirements.txt
 ```
 
-and `src/auction_model_report.py` turns the fits into forecasts:
+[notebooks/auction_model.ipynb](notebooks/auction_model.ipynb) runs everything from the raw data and
+writes every result. On Kaggle, attach the two datasets below, switch the internet on, and choose
+**Save Version**, **Save & Run All**. The same steps in Python:
 
 ```python
-from src import auction_model_report as report
-fits = report.load_fits(folder)
-players, teams = report.forecast_all(fits, [2026])     # one row per player; one per player and team
-report.team_distributions(teams)                       # a middle and a spread for every team and player
+import pickle
+from kaggle_session import prepare
+from input_creation_2.bid_increments import load_increment_table
+from src import auction_model_report as report, auction_model_run as run, table
+
+files = prepare()                                            # 1. ball-by-ball tables from the matches
+prep = table.build(files)                                    # 2. one row per player and team, 2018 to 2027
+with open("run/prep.pkl", "wb") as f:                        #    (make the folder first)
+    pickle.dump(prep, f)
+run.run_all("run", [(2027, s) for s in range(5)])            # 3. trainings: (auction, seed)
+steps = load_increment_table(files["bid_increments"])
+players, teams = report.forecast_all(report.load_fits("run"), [2027], increments=steps)      # 4. forecasts
+report.team_distributions(teams)                             #    a middle and a spread for every team and player
 ```
 
----
+| Step | Time | In parallel? |
+|---|---|---|
+| 1. ball-by-ball tables | about 5 min, once per session | no |
+| 2. table | about 2 min | no |
+| 3. trainings | 8 to 9 min each, about 70 min for all 30 on four processors | yes: every auction and seed on its own, `run_all` runs one per processor |
+| 4. forecasts, all six auctions | under 1 min | yes: every auction on its own |
+| what drives a value (`src/auction_model_explain.py`) | about 1 min | yes: every training on its own |
+| price-only network (`src/price_only.py`) | about 1.5 min per auction | yes: every auction on its own |
+
+All results use five seeds for each of six auctions, so 30 trainings. One training alone is
+`python -m src.auction_model_run run 2027 0`. A run that was stopped goes on where it was. Settings
+that differ from `configs/default.yaml` go into `run/change.json`.
+
+The tests need no data and take about two minutes: `python -m pytest tests`.
 
 ## The data
 
-| Dataset | Required | Holds |
-|---|---|---|
-| `udvasbasak2/ipl-auction-model-inputs` | yes | Cricsheet zips, shot-quality feeds, curated CSVs |
-| `udvasbasak2/ipl-auction-trail-data` | yes | Auction trail, completed players, earnings |
-| `rhitankar21/t20-data-for-auction-project` | no | IPL 2026 Hawkeye ball tracking |
-| venue-impact feed notebook (output) | no | Player × venue Impact per auction, for `data.venue_impact` |
+| Dataset | Holds |
+|---|---|
+| `udvasbasak2/ipl-auction-model-inputs` | Cricsheet matches (`cricsheet/`), and in `update_2027/` the roles, identities, debuts, bid steps, mock prices and the home-ground numbers of every auction |
+| `udvasbasak2/ipl-auction-trail-data` | the bids, players and earnings of every auction |
 
-### `ipl-auction-model-inputs` layout
+`data_sources.py` finds the files by name. Away from Kaggle, set `CRICKET_DATA_DIR` to a folder that
+holds the same files, or to several separated by `:`. What is known to be odd in the data, and how
+it is handled, is in [docs/DATA.md](docs/DATA.md).
 
-```
-cricsheet/      20 × *_json.zip          the Cricsheet men's T20 match feed
-                people.csv               the Cricsheet register
-shotquality/    t20_bbb.parquet
-                t20_bbb-updated.parquet
-                t20_combined.parquet
-identity/       cricinfo_resolution.csv  hand-verified identity decisions
-auction/        player_archetypes.csv    24 curated tags per player
-                bid_increments.csv       bid step per season and price band
-update_2027/    edition_2027.py          order, purses and date of the 2027 auction,
-                                         with its roles, identities, mock prices
-                                         and the venue feed for every auction
-```
-
-`bid_increments.csv` is derived from the auction trail by the Kaggle notebook
-`derive_bid_increments.ipynb` (kept outside this repo). Without it the replay
-engine keeps the old outbid bound and says so.
-
-The directory names are load-bearing: `data_sources` recognises the mount by
-looking for `shotquality/`, and `cricsheet_sources()` globs `cricsheet/*.zip`.
-
-### Venue-impact feed
-
-`data.venue_impact.enabled: true` adds six player-block columns that answer one
-question: should this team target this player, given the grounds it plays at?
-For batting and for bowling, `venue_*_impact_home` is how good he is at grounds
-like the bidding team's home grounds, `venue_*_fit_home` is how much better or
-worse that is than how he does in general, and `venue_*_is_missing` marks players
-the feed does not have.
-
-The numbers come from the Kaggle notebook `venue-impact-feed.ipynb` (kept outside
-this repo), which writes `/kaggle/working/venue_impact/`. Attach that notebook to
-the training notebook with **Add Input → Notebooks**;
-`data_sources.venue_impact_dir()` finds it by the folder name `venue_impact/`. Its
-cutoffs must equal `AUCTION_DATES` in `src/training.py`: a later cutoff raises,
-an earlier one warns.
-
-**Home grounds are an input.** `configs/home_grounds.yaml` holds the grounds
-planned at each auction. To change them, name the teams:
-
-```yaml
-data:
-  venue_impact:
-    enabled: true
-    home_grounds_changes:
-      RCB: {2027: {chinnaswamy: 5, raipur: 2}}    # one season
-      DC: {arun jaitley: 1}                       # every season
-```
-
-To try other grounds on a trained network, without retraining or rebuilding:
+**Home grounds are an input.** `configs/home_grounds.yaml` has the grounds planned at each auction.
+To try others on a trained network, without training again:
 
 ```python
 from input_creation_2.venue_impact import HomeVenueFeatures, feature_columns
-hv = HomeVenueFeatures.for_frame(val_df, feed_dir)
-hv.grounds(2026)                               # every ground that can be used
-val_df[feature_columns()] = hv.features(val_df, {"RCB": {"raipur": 1}})
+rows = prep[1]                                       # the last auction
+grounds = HomeVenueFeatures.for_frame(rows, files["venue"])
+grounds.grounds(2027)                                # every ground that can be used
+rows[feature_columns()] = grounds.features(rows, {"RCB": {"raipur": 1}})
 ```
 
-A ground the feed does not have raises; it is never ignored.
-
-CAPE names are mapped to Cricsheet `person_id`s by matching per-match lines
-(runs, balls faced, balls bowled, runs conceded, wickets) between the feed's
-`cape_match_lines.parquet` and `deliveries.parquet`, with an exact-name
-fallback. The build prints how many players each route resolved, and names any
-player whose record is split over two CAPE spellings.
-
-### What the network is told about a player
-
-| Config key | Values | |
-|---|---|---|
-| `data.career_stats` | `raw`, `shrunk` | `raw`: 121 totals and rates. An undefined rate is written as 0, so a batter who never bowled has the best economy there is. `shrunk`: one column per fact, each rate pulled to the league average by 120 balls, plus last-20-match form and the IPL record (`player_features/career_block.py`) |
-| `data.career_groups` | `null`, or some of `career`, `recent`, `ipl` | Which parts of the shrunk block to use |
-| `data.archetype_tags` | `static`, `as_of` | `static`: opener, finisher, death bowler and so on from `player_archetypes.csv`, one table made from everything known today. `as_of`: recomputed from the balls before each auction (`asof_tags.py`) |
-| `training.team_shrink` | 0 or more | How hard a team's name is held back. 0 is the old free embedding, which starts at random (`valuation_model/team_shrink.py`) |
-| `training.column_lasso` | 0 or more | Lets the network drop a column. Without it, a column with nothing to say keeps the random weights it started with (`valuation_model/column_lasso.py`) |
-
-The model uses `shrunk`, `as_of`, a `team_shrink` of 10 and no column lasso.
-
-Players are matched to their ball-by-ball record by `player_features/identity.py`.
-It needs `player_crosswalk.parquet` in the ball-by-ball folder (written by
-`pipelines.build_shot_attributes`): without it, a player Cricsheet files under
-initials can be given a namesake's record, and the build warns.
-
-### Built, not stored
-
-Two artifacts are derived and rebuilt each session into `/kaggle/working/bbb`:
-
-| Artifact | Built by | Cost |
-|---|---|---|
-| `deliveries/matches/people/wickets/fielding.parquet` | `pipelines/build_bbb.py` | ~3–6 min |
-| `ball_attributes.parquet` | `pipelines/build_shot_attributes.py` | ~2–4 min |
-
-They are not stored because a stored copy is a second thing to keep in sync
-with the zips it came from, and the failure mode when it drifts is silent — a
-delivery table quietly short by a season, giving wrong career totals for
-exactly the players who played most recently.
-
-`data_sources` searches `/kaggle/working` **before** `/kaggle/input`, so if you
-do choose to cache `bbb` as its own dataset, a fresh in-session build still
-wins over the stored copy. Keep it in a separate dataset from the sources.
-
----
-
-## Using the data code directly
-
-```python
-from kaggle_session import prepare
-paths = prepare()          # describes the mounts, builds bbb + shot quality
-```
-
-`prepare()` can be run again: it skips any stage whose output already exists.
-No paths are passed; every default resolves through `data_sources`. When
-something is missing, the error names the dataset to attach rather than the
-path it wanted. `python -m data_sources` prints the whole picture.
-
-### Running off Kaggle
-
-Set `CRICKET_DATA_DIR` to a directory holding the same layout. It accepts
-several paths separated by `:`. This is the only way to read data that is not
-on Kaggle, and it has to be set deliberately:
-
-```bash
-CRICKET_DATA_DIR=/local/kaggle-mirror python -m pipelines.build_bbb
-```
-
----
+**Adding an auction.** Put its files into the datasets, add its date, purse and kind to
+`input_creation_2/seasons.py` and its year to `data_sources.py`, then run
+`python -m pipelines.match_players` and `python -m pipelines.scrape_debuts` for the new players.
 
 ## Layout
 
 ```
-data_sources.py       the only module that resolves a data path
-kaggle_session.py     one-call session bootstrap
-configs/default.yaml  hyperparameters (code, not data, so it stays in the repo)
-notebooks/            the notebook that reproduces the results
-pipelines/            code that BUILDS data. Holds no data.
-  build_bbb.py                  Cricsheet json -> the five parquet tables
-  build_shot_attributes.py      shot-quality feeds -> ball_attributes.parquet
-  identity/                     tools for curating cricinfo_resolution.csv
-input_creation_2/     replay engine, player features, identity resolution
-src/                  training entry points
-  auction_model.py              trains the model for one held-out auction
-  auction_model_run.py          one fit per auction and seed, side by side
-  auction_model_report.py       forecasts, measures and team distributions
-valuation_model/      the parts of the model
-  models.py                     the value network
-  state_formula.py              needs and overseas places
-  bidding_agent.py              the RL agent that sets the limits
-  war_push.py                   threshold, hands and push, and the training loss
-  war_forecast.py               simulated auctions, mock prices, distributions
-explainability/       what the value network has learned
-tests/                pytest suite + standalone audit scripts
+data_sources.py, kaggle_session.py    where the data is; from a fresh session to every input file
+configs/                              the settings and the home grounds
+notebooks/auction_model.ipynb         the results
+pipelines/                            build the ball-by-ball tables; helpers for new players
+input_creation_2/                     from the files to the rows
+  seasons.py, auction_order.py          dates and purses; who was called when
+  auction_replay_engine.py              what each team's bids say, and the state it was in
+  player_inputs.py, player_features/    what is known of a player on the day of the auction
+  venue_impact.py                       how he suits the home grounds of a team
+  verification.py                       stops the build when the table is wrong
+valuation_model/                      the parts of the model
+  models.py, losses.py, training.py     the value network and the likelihood of the bids
+  scarcity.py, needs.py, squads.py      the eight indices, at any squad
+  bidding_agent.py                      the agent that sets the limits
+  war_push.py                           threshold, hands and push
+  war_forecast.py, mock_prices.py       simulated auctions; mock prices
+src/                                  putting them together
+  table.py                              the table of all auctions
+  auction_model.py                      the five steps of the training, for one held-out auction
+  auction_model_run.py                  many trainings side by side
+  auction_model_report.py               forecasts and measures
+  auction_model_explain.py              what drives a value
+  price_only.py                         the comparison: a standard regression from a player to his price
+tests/
 ```
-
-A planning tool for a single team, which says what to pay once money is kept
-back for the roles still open, is described in
-[docs/LOOKAHEAD.md](docs/LOOKAHEAD.md).
-
----
-
-## Notes on the data itself
-
-- The Cricsheet zips here are a **newer snapshot** than the unzipped copy in
-  `rhitankar21/t20-data-for-auction-project`: +183 T20 internationals, +115
-  T20 Blast, +33 MLC, +16 LPL. Build from these, not from there.
-- `mlt_male_json.zip` (Major League Tournament, 134 matches) is absent from
-  that dataset entirely — but all 134 are dropped by `match_passes_filter`
-  anyway, so it contributes zero deliveries. It is uploaded for completeness.
-- A full build over all 20 zips needs several GB of RAM. Kaggle is fine; a
-  small container is not.

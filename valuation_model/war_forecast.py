@@ -6,16 +6,18 @@ In one simulated auction of a player
     value    v_j = middle_j + tau * z + sigma_j * z_j        z shared by all teams, z_j each team's own
     limit    the highest price whose value is still below v_j (the bidding rule), at most what the team can pay
     war      valuation_model/war_push.play: who fights, who raises a hand, how far everyone is pushed
-    price    the second-highest pushed limit in a war, the base price otherwise, unsold if no limit reaches base
+    price    the second-highest pushed limit in a war, the base price otherwise, unsold if no limit reaches base;
+             moved to the nearest bid the auction allows
 
 Learned here, from earlier auctions: the bar (`learn_bar`) and `keen` (`match_hands`).
 """
 
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 
+from input_creation_2.bid_increments import nearest_bid
+from input_creation_2.seasons import auction_kind
 from valuation_model.war_push import BAR, POINTS, bar_of, bid_step, play
 
 PRICE, WORTH = [f"price_{j}" for j in range(POINTS)], [f"worth_{j}" for j in range(POINTS)]
@@ -44,9 +46,9 @@ def draws_of(key, draws, K, seed=0):
     return rng.standard_normal(draws), rng.standard_normal((draws, K)), rng.gumbel(size=(draws, K))
 
 
-def kind_numbers(numbers, year, mega):
+def kind_numbers(numbers, year):
     """a, b, c, keen of the curve for this kind of auction."""
-    return {"a": numbers["a"], "b": numbers["b"], "c": numbers["c"]["mega" if year in mega else "mini"],
+    return {"a": numbers["a"], "b": numbers["b"], "c": numbers["c"][auction_kind(year)],
             "keen": numbers.get("keen", 0.0)}
 
 
@@ -80,7 +82,7 @@ def learn_bar(teams, sold, war, draws=200):
     return best[1]
 
 
-def match_hands(teams, real_hands, numbers, mega=(2018, 2022, 2025), draws=100, most=30.0):
+def match_hands(teams, real_hands, numbers, draws=100, most=30.0):
     """
     keen: the number with which simulated wars of the players who really had a
     war get as many hands, on average, as the real ones. real_hands: per row
@@ -91,7 +93,7 @@ def match_hands(teams, real_hands, numbers, mega=(2018, 2022, 2025), draws=100, 
         if g["_hands"].iloc[0] > 0 and len(g) >= 2:
             z, own, noise = draws_of(key, draws, len(g))
             y, room = limits(g, base, z, own)
-            ready.append((y, room, bar_of(base, done, numbers.get("bar")), noise, kind_numbers(numbers, key[0], mega), g["_hands"].iloc[0]))
+            ready.append((y, room, bar_of(base, done, numbers.get("bar")), noise, kind_numbers(numbers, key[0]), g["_hands"].iloc[0]))
     if not ready:
         return 0.0
     real = np.mean([r[-1] for r in ready])
@@ -136,14 +138,16 @@ def believe(log_price, log_mock, miss, rng):
     return np.minimum(np.searchsorted(np.cumsum(w) / w.sum(), at), len(p) - 1)
 
 
-def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=None, miss=None):
+def forecast(teams, numbers, increments, draws=1000, seed=0, mocks=None, miss=None):
     """
     Every player of `teams` auctioned `draws` times. numbers: a, b, c, keen and
     bar of auction_model.train. mocks: {(year, lot): mock price in lakh} and
     miss (mock_miss) let a mock price say which of these auctions to believe.
+    increments: the auctions' bid steps (input_creation_2/bid_increments.py); every price
+    is then moved to the nearest bid. None leaves the prices between two bids.
     Returns (teams, samples).
-    teams:   the rows that can bid, with each team's chance to raise a hand and to buy, and the
-             chance that its limit (LIMIT) and its final bid (FINAL: the limit after the push it
+    teams:   the rows that can bid, with each team's chance to raise a hand and to buy, what it
+             pays for him on average (nothing when it does not buy), and the chance that its limit (LIMIT) and its final bid (FINAL: the limit after the push it
              gets once rivals fight) reach each of STEPS prices, evenly spaced in log price from
              the base price to the most it can pay. `distributions` turns these into normals.
     samples: {(year, lot): (base, log(price / base) or nan when unsold, hands in a war or 0)}.
@@ -152,7 +156,7 @@ def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=
     for key, g, base, done in _lots(teams):
         z, own, noise = draws_of(key, draws, len(g), seed)
         y, room = limits(g, base, z, own)
-        fights, hands, push, final = play(y, room, bar_of(base, done, numbers.get("bar")), kind_numbers(numbers, key[0], mega), noise)
+        fights, hands, push, final = play(y, room, bar_of(base, done, numbers.get("bar")), kind_numbers(numbers, key[0]), noise)
         war, sold = fights.sum(axis=1) >= 2, (y > -np.inf).any(axis=1)
         second = np.partition(final, -2, axis=1)[:, -2] if len(g) > 1 else np.full(draws, -np.inf)
         buyer = np.where(war[:, None], final, y).argmax(axis=1)
@@ -164,11 +168,14 @@ def forecast(teams, numbers, mega=(2018, 2022, 2025), draws=1000, seed=0, mocks=
             log_price, count, hands, buys, y, final = log_price[kept], count[kept], hands[kept], buys[kept], y[kept], final[kept]
             value = middle + g[TAU].to_numpy(float) * z[kept, None] + g[SIGMA].to_numpy(float) * own[kept]
             middle, spread = value.mean(axis=0), value.std(axis=0)
+        if increments is not None:
+            log_price = np.log(nearest_bid(increments, key[0], base, base * np.exp(log_price)) / base)
         samples[key] = (base, log_price, count)
         at = np.linspace(0, 1, STEPS)[:, None, None] * room - 1e-9
         reach = np.concatenate([(x >= at).mean(axis=1) for x in (y, final)])
-        chances = np.vstack([hands.mean(axis=0), buys.mean(axis=0), (y > -np.inf).mean(axis=0), middle, spread, reach]).T
-        out.append(pd.concat([g, pd.DataFrame(chances, index=g.index, columns=["chance_hand", "chance_buys", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL])], axis=1))
+        pays = (buys * base * np.exp(np.nan_to_num(log_price))[:, None]).mean(axis=0)
+        chances = np.vstack([hands.mean(axis=0), buys.mean(axis=0), pays, (y > -np.inf).mean(axis=0), middle, spread, reach]).T
+        out.append(pd.concat([g, pd.DataFrame(chances, index=g.index, columns=["chance_hand", "chance_buys", "pays", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL])], axis=1))
     return pd.concat(out, ignore_index=True), samples
 
 
@@ -179,7 +186,7 @@ def pool(forecasts):
     middle: spread^2 = mean(spread^2) + variance of the middles.
     """
     teams, samples = [f[0] for f in forecasts], [f[1] for f in forecasts]
-    key, mean = ["auction_year", "auction_order", "team"], ["chance_hand", "chance_buys", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL, MIDDLE, SIGMA, TAU]
+    key, mean = ["auction_year", "auction_order", "team"], ["chance_hand", "chance_buys", "pays", "wants_him", "value_middle", "value_spread", *LIMIT, *FINAL, MIDDLE, SIGMA, TAU]
     grouped = pd.concat([t[key + mean].assign(square=t["value_spread"] ** 2) for t in teams]).groupby(key)
     average = grouped[[*mean, "square"]].mean()
     average["value_spread"] = np.sqrt(average.pop("square") + grouped["value_middle"].var(ddof=0))
@@ -198,7 +205,6 @@ def distributions(teams):
     pay it stops there. gap: the largest difference between the normal's chance
     and the simulated one, at any price.
     """
-    from scipy.stats import norm
     m, total = teams["value_middle"].to_numpy(float), teams["value_spread"].to_numpy(float)
     low, high = np.log(teams[PRICE[0]].to_numpy(float)), np.log(teams[PRICE[-1]].to_numpy(float))
     out = {"value_middle": m, "value_spread": total}
@@ -221,14 +227,15 @@ def distributions(teams):
 
 
 def table(samples):
-    """One row per player: chance of a sale and of a war, and prices in lakh if he is sold."""
+    """One row per player: chance of a sale and of a war, and prices in lakh if he is sold. The typical, low and high price are each one of the simulated prices."""
+    at = lambda p, q: np.quantile(p, q, method="inverted_cdf")
     rows = []
     for (year, lot), (base, y, hands) in samples.items():
         sold, war = ~np.isnan(y), hands > 0
         p = base * np.exp(y[sold]) if sold.any() else np.array([base])
         rows.append({"auction_year": year, "auction_order": lot, "base": base, "chance_sold": sold.mean(),
-                     "chance_war": war.sum() / max(sold.sum(), 1), "typical": np.median(p), "expected": p.mean(),
-                     "low": np.quantile(p, 0.1), "high": np.quantile(p, 0.9), "chance_ten_crore": (p >= 999.99).mean(),
-                     "price_in_a_war": float(np.median(base * np.exp(y[war]))) if war.any() else np.nan,
+                     "chance_war": war.sum() / max(sold.sum(), 1), "typical": at(p, 0.5), "expected": p.mean(),
+                     "low": at(p, 0.1), "high": at(p, 0.9), "chance_ten_crore": (p >= 999.99).mean(),
+                     "price_in_a_war": float(at(base * np.exp(y[war]), 0.5)) if war.any() else np.nan,
                      "hands_in_a_war": hands[war].mean() if war.any() else np.nan})
     return pd.DataFrame(rows)

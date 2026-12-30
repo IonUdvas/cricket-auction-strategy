@@ -1,14 +1,15 @@
 """
-Train the model for one held-out auction, as its own process:
+Trainings, each in its own process:
 
-    python -m src.auction_model_run <folder> <auction> <seed> <steps>
+    python -m src.auction_model_run <folder> <auction> <seed> [steps]
 
-`folder` holds prep.pkl (frames of every auction, prepare_holdout_data's
-output), change.json (settings that differ from configs/default.yaml) and
-purses.json. Only the auctions before the held-out one are trained on. The
-result is saved as <folder>/fits/<auction>_<seed>.pkl.
+`folder` holds prep.pkl, the table of src/table.py, and may hold change.json with settings that
+differ from configs/default.yaml: {"change": {"training": {...}}, "agent": {...}}. Only the
+auctions before <auction> are trained on. The result is saved as <folder>/fits/<auction>_<seed>.pkl.
+
+One training takes 8 to 9 minutes on one processor. The trainings do not depend on each other:
+`run_all` runs as many side by side as there are processors.
 """
-from __future__ import annotations
 
 import copy
 import json
@@ -19,55 +20,51 @@ import sys
 import time
 from pathlib import Path
 
+import pandas as pd
+import torch
+
+from src import auction_model, settings
+
 
 def name_of(job):
     return "{}_{}".format(*job)
 
 
-def fold(prep, year):
+def fold(prepared, year):
     """(rows of the auctions before `year`, rows of `year`, encoders, role columns)."""
-    import pandas as pd
-    before, last, encoders, roles = prep
+    before, last, encoders, roles = prepared
     every = pd.concat([before, last], ignore_index=True)
     out = []
     for rows in (every["auction_year"] < year, every["auction_year"] == year):
         f = every[rows].reset_index(drop=True)
         f.attrs = copy.deepcopy(before.attrs)
+        if f.empty:
+            raise ValueError(f"the table has no rows for {'the auctions before ' if not out else ''}{year}")
         out.append(f)
     return (*out, encoders, roles)
 
 
-def settings_for(change, steps, agent=None):
-    """The whole configuration of one fit."""
-    from src import training as T
-    from src.experiments import _deep_update
-    cfg = _deep_update(copy.deepcopy(T.config), copy.deepcopy(change))
-    cfg["model"].update(shared_effect=True, state_formula=["gap", "overseas_used"])
-    cfg["training"]["budget_steps"] = steps
-    cfg["rl_double"] = {**(cfg.get("rl_double") or {}), **(agent or {})}
-    return cfg
+def settings_of(folder, steps=None):
+    """The settings of the runs in `folder`."""
+    path = Path(folder) / "change.json"
+    given = json.loads(path.read_text()) if path.exists() else {}
+    return settings.load(given.get("change"), given.get("agent"), steps)
 
 
-def one(folder, year, seed, steps):
-    import torch
+def one(folder, year, seed, steps=None):
     torch.set_num_threads(1)
-    from src import auction_model, training as T
-    folder = Path(folder)
-    prep = pickle.loads((folder / "prep.pkl").read_bytes())
-    T.AUCTION_MAX_PURSES.update({int(k): v for k, v in json.loads((folder / "purses.json").read_text()).items()})
-    given = json.loads((folder / "change.json").read_text())
-    T.config.update(settings_for(given["change"], steps, given.get("agent")))
-    began = time.time()
-    result = auction_model.train(fold(prep, year), seed=seed, cfg=T.config)
-    result.update(job=(year, seed), steps=steps, minutes=(time.time() - began) / 60)
+    folder, began = Path(folder), time.time()
+    cfg = settings_of(folder, steps)
+    result = auction_model.train(fold(pickle.loads((folder / "prep.pkl").read_bytes()), year), seed=seed, cfg=cfg)
+    result.update(job=(year, seed), steps=cfg["training"]["budget_steps"], minutes=(time.time() - began) / 60)
     path = folder / "fits" / f"{name_of((year, seed))}.pkl"
     path.parent.mkdir(exist_ok=True)
-    part = path.with_suffix(".part")
+    part = path.with_suffix(".part")            # a run that is stopped here must not leave half a file
     part.write_bytes(pickle.dumps(result))
     part.replace(path)
 
 
-def run_all(folder, jobs, steps, at_a_time=None):
+def run_all(folder, jobs, steps=None, at_a_time=None):
     """Every (auction, seed) in its own process; what is finished already is not repeated."""
     folder = Path(folder)
     (folder / "fits").mkdir(exist_ok=True)
@@ -82,7 +79,7 @@ def run_all(folder, jobs, steps, at_a_time=None):
             while left and len(running) < (at_a_time or os.cpu_count() or 2):
                 job = left.pop(0)
                 log = open(folder / "logs" / f"{name_of(job)}.txt", "w")
-                running[job] = subprocess.Popen([sys.executable, "-m", "src.auction_model_run", str(folder), *map(str, job), str(steps)],
+                running[job] = subprocess.Popen([sys.executable, "-m", "src.auction_model_run", str(folder), *map(str, job), *([str(steps)] if steps else [])],
                                                 stdout=log, stderr=subprocess.STDOUT, env=env)
             time.sleep(1)
             for job in [j for j, p in running.items() if p.poll() is not None]:

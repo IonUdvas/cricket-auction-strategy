@@ -2,10 +2,8 @@
 Bridge from an auction roster (Cricbuzz names + Cricbuzz playerIds) to Cricsheet
 person ids.
 
-The ball-by-ball side is now identity-clean: every delivery carries a stable
-`person_id`.  The auction side still arrives as free-text names, so exactly one
-join remains ambiguous, and this module makes that join explicit, auditable, and
-conservative rather than silent.
+Every delivery carries a stable `person_id`, and the auction files have names, so
+this is the one place where a player could be taken for another.  It does not guess.
 
 Resolution happens **once per auction playerId**, not once per roster row.  A
 playerId is one human being across every year it appears, so it gets one answer,
@@ -35,12 +33,11 @@ Resolution order for a single spelling, first match wins:
 
 Tiers 3-6 do not stop at the first tier that produces candidates.  A tier that
 produces several candidates and cannot be narrowed by squad evidence **falls
-through to the next tier** instead of terminating the search.  That single
-change is what lets "Rohit Sharma" be found: the exact tier matches two obscure
+through to the next tier** instead of ending the search.  That is how
+"Rohit Sharma" is found: the exact tier matches two obscure
 domestic namesakes whose Cricsheet names are spelled out in full, neither of
 whom ever played for Mumbai, and the man everyone means is filed as "RG Sharma",
-four tiers down.  Terminating at the first ambiguous tier hid him -- along with
-Suryakumar Yadav, Axar Patel, Harshal Patel and most of the top of the auction.
+four tiers down.
 
 Cricsheet files most people under initials, so without the everyday names tiers
 5-6 are often the first to speak, and a single hit there can be the wrong man:
@@ -53,8 +50,6 @@ Anything that resolves to more than one person, or to none, is left
 `has_history = 0`, which is honest; guessing would silently attach one
 cricketer's career to another.
 """
-
-from __future__ import annotations
 
 import re
 import unicodedata
@@ -572,13 +567,6 @@ class PlayerIdentityResolver:
         self.unresolved.append((player_id, names[0] if names else None))
         return None, "unresolved"
 
-    def resolve_one(self, player_id, player_name, context=None):
-        """Single-row convenience wrapper, kept for callers that have one row
-        and one context.  `resolve` is the real entry point."""
-        return self.resolve_player(
-            player_id, [player_name], [context] if context else ()
-        )
-
     def resolve(self, roster, id_column="playerId", name_column="playerName",
                 team_column="playsForTeam", season_column="season_year",
                 country_column="country"):
@@ -671,43 +659,3 @@ class PlayerIdentityResolver:
                     decisions[p] = (None, "claimed_by_namesake")
                     self.unresolved.append(
                         (p, roster.loc[roster[id_column] == p, name_column].iloc[0]))
-
-    def report(self, roster_resolved=None):
-        lines = []
-        if roster_resolved is not None:
-            counts = roster_resolved["match_method"].value_counts().to_dict()
-            total = len(roster_resolved)
-            matched = int(roster_resolved["person_id"].notna().sum())
-            ids = roster_resolved.drop_duplicates(subset=["playerId"]) \
-                if "playerId" in roster_resolved.columns else roster_resolved
-            n_ids = len(ids)
-            id_hits = int(ids["person_id"].notna().sum())
-            lines.append(f"resolved {matched}/{total} rows ({matched / total:.1%}), "
-                         f"{id_hits}/{n_ids} playerIds ({id_hits / n_ids:.1%})")
-            lines.append(f"  by method: {counts}")
-        if self.collisions:
-            lines.append(f"  collisions ({len(self.collisions)}) -- one "
-                         f"Cricsheet person claimed by several playerIds:")
-            for person, pids in self.collisions[:25]:
-                lines.append(f"    {person} <- {pids}")
-        if self.conflicts:
-            lines.append(f"  spelling conflicts ({len(self.conflicts)}):")
-            for pid, name, hits in self.conflicts[:25]:
-                lines.append(f"    {name!r} (auction id {pid}) -> spellings "
-                             f"disagreed between {hits}")
-        if self.ambiguous:
-            lines.append(f"  ambiguous ({len(self.ambiguous)}):")
-            for pid, name, how, hits in self.ambiguous[:25]:
-                lines.append(f"    {name!r} (auction id {pid}) -> {how} hit {hits}")
-        if self.unresolved:
-            lines.append(f"  unresolved ({len(self.unresolved)}):")
-            for pid, name in self.unresolved[:25]:
-                lines.append(f"    {name!r} (auction id {pid})")
-        if self.conflicts or self.ambiguous or self.unresolved:
-            lines.append(
-                "  -> resolve these by adding a row to "
-                "cricinfo_resolution.csv "
-                "(playerId, playerName, cricinfo_id, dob, method, note) "
-                "and re-run"
-            )
-        return "\n".join(lines)

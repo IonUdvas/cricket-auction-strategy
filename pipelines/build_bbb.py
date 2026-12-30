@@ -3,14 +3,10 @@ Build a ball-by-ball dataset for men's T20 cricket from Cricsheet JSON.
 
 Cricsheet JSON format reference: https://cricsheet.org/format/json/
 
-Why this exists
----------------
-The previous parquet keyed everything on player *name strings*, which are both
-fragmented (one player appears as "KL Rahul" and "Lokesh Rahul") and collided
-(two different players share "Amit Mishra").  Cricsheet ships a per-match
-`info.registry.people` block mapping every name used in that file to a stable
-8-character person id, so every row produced here carries an id and the name is
-only ever a display label.
+Names do not identify a player: one appears as "KL Rahul" and "Lokesh Rahul",
+and two share "Amit Mishra".  Every match file maps the names in it to stable
+8-character person ids (`info.registry.people`), so every row carries the id
+and the name is only a label.
 
 Outputs (parquet, written to --out-dir)
 --------------------------------------
@@ -42,8 +38,6 @@ result should be uploaded as a dataset version rather than left in the
 session.
 """
 
-from __future__ import annotations
-
 import argparse
 import glob
 import io
@@ -54,7 +48,6 @@ import zipfile
 from collections import defaultdict
 from tqdm import tqdm
 
-import numpy as np
 import pandas as pd
 
 # ---------------------------------------------------------------------------
@@ -534,7 +527,7 @@ def build(
         if n:
             # wickets and fielding are keyed on (match_id, innings) and must be
             # filtered by the same rule. Otherwise they keep rows pointing at
-            # innings that no longer exist in deliveries, and the downstream
+            # innings that are not in deliveries, and the downstream
             # join on (match_id, innings) produces nulls that
             # `astype(np.int32)` turns into INT_MIN rather than raising.
             super_keys = set(
@@ -771,7 +764,7 @@ def main(argv=None):
         # is extracted into the session first.
         paths = ds.cricsheet_sources()
         print(f"Reading {len(paths)} Cricsheet source(s) from "
-              f"{ds.DATASETS['inputs']['slug']}.")
+              f"the inputs dataset.")
 
     if not paths:
         p.error("nothing to read: pass --sources and/or --download, or "
@@ -779,16 +772,14 @@ def main(argv=None):
 
     print(f"\nBuilding from {len(paths)} source(s) -> {out_dir}\n")
 
-    # The register is optional. Resolved through data_sources so it is found
-    # in the inputs dataset, not next to a raw directory that no longer
-    # exists in a data-free repo.
-    register_path = args.register or ds.people_register()
+    # The register of all people is optional.
+    register_path = args.register or ds.find_file("people.csv", required=False)
 
     build(paths, out_dir,
           drop_super_overs=not args.keep_super_overs,
           register_path=register_path)
     print(f"\nWrote to {out_dir}.")
-    print("Next: python -m pipelines.build_shot_attributes")
+    print("Next: python -m pipelines.build_player_names")
     return 0
 
 
