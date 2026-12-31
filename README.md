@@ -82,7 +82,9 @@ above the threshold a team uses, so a pushed limit never passes what the team ca
 (`input_creation_2/bid_increments.py`).
 
 A forecast plays each player's auction many times and reads the chances, the price range and each
-team's distribution off these simulated auctions (`valuation_model/war_forecast.py`).
+team's distribution off these simulated auctions (`valuation_model/war_forecast.py`). The price
+range is the shortest one that holds 80% of his simulated sales, where short means a small ratio
+of its two ends.
 
 ### Training
 

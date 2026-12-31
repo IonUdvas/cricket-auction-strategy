@@ -227,6 +227,19 @@ def prices(p):
             "price error, base-price players": off[~war].mean(), "price error in a war": in_war.mean(), "range error": s["range_error"].mean()}
 
 
+def ranges(p):
+    """The price ranges of the sold players: how many real prices are inside, and how wide they are in crore."""
+    s = p[p["paid"].notna()]
+    width = (s["high"] - s["low"]) / 100
+    return {"sold players": len(s), "real price inside": ((s["paid"] >= s["low"] * 0.9999) & (s["paid"] <= s["high"] * 1.0001)).mean(), "typical width, crore": width.median(), "average width, crore": width.mean()}
+
+
+def range_table(versions, groups):
+    """`ranges` of every method in versions ({name: players}) for every group of auctions ({name: years}) it has forecast in full."""
+    out = {(group, name): ranges(p[p["auction_year"].isin(years)]) for group, years in groups.items() for name, p in versions.items() if years and set(years) <= set(p["auction_year"])}
+    return pd.DataFrame(out).T.rename_axis(["auctions", "method"])
+
+
 def teams_right(p, t):
     """Who raises a hand and who buys."""
     t = t.copy().assign(bid=t["observation_type"].isin(["interval", "right"]), bought=t["winner"].astype(bool))
