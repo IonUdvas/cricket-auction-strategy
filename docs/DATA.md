@@ -17,6 +17,9 @@ Raw: collected and not changed. By hand: somebody read a source and typed or che
 | `configs/home_grounds.yaml`, `configs/ground_names.yaml`, `input_creation_2/seasons.py` | by hand | announced home grounds, spellings of grounds, dates and purses |
 | ball-by-ball tables, `bid_increments_2027.csv`, `venue_impact_cricsheet/` | built | `pipelines/build_bbb.py`, `build_bid_steps.py`, `build_home_fit.py` |
 
+The three Cricbuzz sources are not public and are not passed on, and neither is `player_styles_2027.csv`. How the
+packages for reviewers are split is in the [README](../README.md#the-data).
+
 ## Corrections
 
 * **Order of the players.** The rosters carry the time each record was last changed. Records that

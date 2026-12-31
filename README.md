@@ -157,10 +157,10 @@ writes every result. On Kaggle, attach the two datasets below, switch the intern
 **Save Version**, **Save & Run All**. It takes about three hours, and at the end it saves the trained
 models as a Kaggle Model.
 
-[notebooks/reviewer_walkthrough.ipynb](notebooks/reviewer_walkthrough.ipynb) is the short way in. It
-builds the tables from the original data, puts them through the saved models, works out one player by
-hand, and compares the results with the published ones. It trains nothing, unless its switch for one
-training is turned on.
+[notebooks/reviewer_walkthrough.ipynb](notebooks/reviewer_walkthrough.ipynb) is the one to
+read first. It explains the model from the rules of the auction on, follows one player from the original data to his price, and
+compares the results with the published ones. It uses the saved models and trains nothing, unless its switch for one training is
+turned on. It takes about 20 minutes.
 
 The steps in Python:
 
@@ -207,9 +207,13 @@ For the reviewer notebook the same things come in three packages. It finds them 
 
 | Package | Holds |
 |---|---|
-| `ipl-auction-review-data` (dataset) | the original data: matches, auctions, players, mock prices, and the home-ground table |
-| `ipl-auction-review-private` (dataset, private) | batting hand and bowling type of 6,633 people, from a feed that may not be passed on. It is only needed to build the home-ground table again; without it the table of the first package is used |
+| `ipl-auction-review-data` (dataset, public) | the Cricsheet matches, who the players are in them, mock prices, and the home-ground table |
+| `ipl-auction-review-private` (dataset, private) | the tables collected from Cricbuzz (players, bids and salaries of every auction, player pages with the role tags), and the batting hands and bowling types of 6,633 people |
 | `ipl-auction-models` ([Kaggle Model](https://www.kaggle.com/models/udvasbasak2/ipl-auction-models)) | the 30 trained models behind the results, their settings and `final_results.json` |
+
+The Cricbuzz tables are not ours to pass on. The reviewer notebook uses all of them and shows a few rows of each, so everybody can
+read its saved version, and only somebody with the private dataset can run it. The saved output of `auction_model.ipynb` holds whole
+tables, among them every player's price, so that notebook stays private on Kaggle.
 
 `data_sources.py` finds the files by name. Away from Kaggle, set `CRICKET_DATA_DIR` to a folder that
 holds the same files, or to several separated by `:`. What is known to be odd in the data, and how
