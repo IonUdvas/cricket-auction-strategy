@@ -6,7 +6,7 @@ import torch
 
 from valuation_model.losses import SharedEffectLikelihood
 from input_creation_2.bid_increments import bids, nearest_bid, validate_increment_table
-from valuation_model.war_forecast import FINAL, LIMIT, MIDDLE, PRICE, SIGMA, TAU, WORTH, believe, distributions, forecast, learn_bar, match_hands, pool, table
+from valuation_model.war_forecast import FINAL, LIMIT, MIDDLE, PRICE, SIGMA, TAU, WORTH, believe, distributions, forecast, learn_bar, match_hands, pool, shortest_range, table
 from valuation_model.war_push import (BAR, COLUMNS, POINTS, WarPushLoss, bar_of, label_rows, play, push_size, pushed, raise_hands, war_bids)
 
 
@@ -255,6 +255,16 @@ def test_a_price_goes_to_the_nearest_bid():
         nearest_bid(STEPS_OF_2024, 2025, 50, [60])
 
 
+def test_the_range_is_the_shortest_that_holds_its_share():
+    assert shortest_range([1, 2, 2, 2, 2, 2, 2, 2, 2, 50]) == (2, 2)
+    assert shortest_range([30] * 5 + [40, 60, 90, 200, 400]) == (30, 90)                         # half the sales at the base price
+    assert shortest_range([1, 10, 11, 12, 13, 14, 15, 16, 17, 100]) == (10, 17)                  # it may leave out both ends
+    assert shortest_range([1, 2, 4, 8, 16]) == (1, 8)                                            # 2 to 16 is as short: the cheaper one
+    prices = np.exp(np.random.default_rng(0).normal(size=1001))
+    low, high = shortest_range(prices)
+    assert ((prices >= low) & (prices <= high)).sum() == 801 and high / low <= np.quantile(prices, 0.9) / np.quantile(prices, 0.1)
+
+
 def test_bid_steps_move_the_prices_and_nothing_else():
     f = lots()
     (t, between), (u, stepped) = (forecast(f, NUMBERS, i, draws=300) for i in (None, STEPS_OF_2024))
@@ -262,7 +272,7 @@ def test_bid_steps_move_the_prices_and_nothing_else():
     legal = bids(STEPS_OF_2024, 2024, 50, 4000)
     for c in ("typical", "low", "high"):
         assert np.isclose(b[c].to_numpy()[:, None], legal).any(axis=1).all() and not np.isclose(a[c].to_numpy()[:, None], legal).any(axis=1).all()
-        assert np.abs(b[c] - a[c]).max() <= 12.5 + 1e-6                                              # at most half a step
+    assert np.abs(b["typical"] - a["typical"]).max() <= 12.5 + 1e-6                                  # at most half a step; the shortest range may move on to another one
     for c in ("chance_sold", "chance_war", "hands_in_a_war"):
         np.testing.assert_allclose(a[c], b[c])
     np.testing.assert_allclose(t[["chance_hand", "chance_buys", *LIMIT, *FINAL]], u[["chance_hand", "chance_buys", *LIMIT, *FINAL]])

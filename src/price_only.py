@@ -21,11 +21,12 @@ import numpy as np
 import pandas as pd
 import torch
 
-from src.auction_model_report import range_error
+from src.auction_model_report import MEGA, range_error
 from src.auction_model_run import fold
 from src.training import normalise_prices, price_scale
 from valuation_model.models import build_mlp
 from valuation_model.scaling import BlockScaler
+from valuation_model.war_forecast import shortest_range
 
 HIDDEN, DROPOUT, RATE, SHRINK = 32, 0.1, 1e-3, 0.05        # SHRINK: penalty on the squared weights
 MOST, EVERY, RUNS = 800, 25, 5              # longest training in steps, how often to look, networks averaged
@@ -102,11 +103,30 @@ def forecast(before, now, runs=RUNS):
     war = np.where(prices > base[:, None] * 1.0001, prices, np.nan)
     with np.errstate(all="ignore"):
         in_war = np.nanmedian(war, axis=1)
+    low, high = np.array([shortest_range(p) for p in prices]).T
     out = pd.DataFrame({"auction_year": test["auction_year"], "auction_order": test["auction_order"], "player": test["playerName"], "base": base, "paid": test["paid"],
-                        "typical": np.median(prices, axis=1), "expected": prices.mean(axis=1), "low": np.quantile(prices, 0.1, axis=1), "high": np.quantile(prices, 0.9, axis=1),
+                        "typical": np.median(prices, axis=1), "expected": prices.mean(axis=1), "low": low, "high": high,
                         "chance_ten_crore": (prices >= 999.99).mean(axis=1), "chance_war": np.isfinite(war).mean(axis=1), "chance_sold": 1.0, "price_in_a_war": in_war})
     out["range_error"] = [range_error(np.log(p / b), np.log(x / b)) for p, b, x in zip(prices, base, out["paid"])]
     return out, (best + 1) * EVERY, pd.Series(miss, index=(np.arange(len(miss)) + 1) * EVERY)
+
+
+def same_base(prep, years):
+    """
+    The simplest forecast with a range: what sold players with about the same base price (under 50 lakh,
+    50 to 100, 100 to 200, 200 and up) went for in the earlier auctions of the same kind, mini or mega,
+    as a multiple of the base price. Same columns as a forecast, as far as the price ranges need them.
+    """
+    one = pd.concat(prep[:2]).drop_duplicates(["auction_year", "auction_order"])
+    one = one[one["auctionPrice"].notna()]
+    d = pd.DataFrame({"auction_year": one["auction_year"], "auction_order": one["auction_order"], "player": one["playerName"], "base": one["basePrice"].astype(float), "paid": one["auctionPrice"].astype(float)})
+    group, mega, rows = np.digitize(d["base"], [50, 100, 200]), d["auction_year"].isin(MEGA), []
+    for i, r in enumerate(d.itertuples()):
+        if r.auction_year in years:
+            past = d[(d["auction_year"] < r.auction_year) & (mega == mega.iloc[i]) & (group == group[i])]
+            prices = (past["paid"] / past["base"] * r.base).to_numpy()
+            rows.append([*r[1:], np.median(prices), *shortest_range(prices)])
+    return pd.DataFrame(rows, columns=[*d.columns, "typical", "low", "high"])
 
 
 def forecast_all(prep, years):

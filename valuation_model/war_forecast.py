@@ -226,16 +226,34 @@ def distributions(teams):
     return pd.DataFrame(out, index=teams.index)
 
 
+def shortest_range(prices, share=0.8):
+    """
+    (low, high): the shortest range that holds `share` of the prices, both ends among them. Short means
+    a small ratio high / low, as all price errors are ratios. Many simulated sales end exactly at the
+    base price. From the 10% to the 90% point such a forecast would start at the base price and still
+    leave out the dearest tenth only, so it would hold about 90%. Of equally short ranges the cheapest.
+    """
+    x = np.sort(np.asarray(prices, float))
+    k = int(np.ceil(share * len(x) - 1e-9))                 # so many prices are inside
+    width = np.log(x[k - 1:] / x[:len(x) - k + 1])
+    i = int(np.flatnonzero(width <= width.min() + 1e-9)[0])
+    return x[i], x[i + k - 1]
+
+
 def table(samples):
-    """One row per player: chance of a sale and of a war, and prices in lakh if he is sold. The typical, low and high price are each one of the simulated prices."""
+    """
+    One row per player: chance of a sale and of a war, and prices in lakh if he is sold. The typical price
+    (the median) and the ends of the range, low and high (shortest_range), are each one of the simulated prices.
+    """
     at = lambda p, q: np.quantile(p, q, method="inverted_cdf")
     rows = []
     for (year, lot), (base, y, hands) in samples.items():
         sold, war = ~np.isnan(y), hands > 0
         p = base * np.exp(y[sold]) if sold.any() else np.array([base])
+        low, high = shortest_range(p)
         rows.append({"auction_year": year, "auction_order": lot, "base": base, "chance_sold": sold.mean(),
                      "chance_war": war.sum() / max(sold.sum(), 1), "typical": at(p, 0.5), "expected": p.mean(),
-                     "low": at(p, 0.1), "high": at(p, 0.9), "chance_ten_crore": (p >= 999.99).mean(),
+                     "low": low, "high": high, "chance_ten_crore": (p >= 999.99).mean(),
                      "price_in_a_war": float(at(base * np.exp(y[war]), 0.5)) if war.any() else np.nan,
                      "hands_in_a_war": hands[war].mean() if war.any() else np.nan})
     return pd.DataFrame(rows)

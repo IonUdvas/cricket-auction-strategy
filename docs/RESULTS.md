@@ -102,6 +102,19 @@ The forecast puts five training runs together. Each of them alone:
 | 2026 | 0.630 ± 0.010 | 0.423 ± 0.002 | 0.699 ± 0.007 |
 | 2027 | 0.656 ± 0.012 | 0.471 ± 0.004 | 0.705 ± 0.006 |
 
+### The 80% price ranges
+
+A player's range is the shortest range of prices that holds 80% of his simulated sales, where short means a small ratio of its two ends. Many simulated sales end exactly at the base price. A range from the 10% to the 90% point would leave out only the dearest tenth of such a player's sales, and would be longer than it has to be. Each cell: real prices inside / median width / average width, over the sold players, widths in crore.
+
+| Method | 2025 to 2027 | 2025 | 2026 | 2027 | 2026 and 2027 |
+|---|---|---|---|---|---|
+| Our model | 83% / 2.5 / 4.1 | 86% / 2.4 / 4.3 | 81% / 2.5 / 3.3 | 79% / 2.9 / 4.4 | 80% / 2.5 / 3.8 |
+| Price-only network | 81% / 2.3 / 4.6 | 85% / 3.3 / 5.7 | 81% / 1.1 / 3.4 | 74% / 1.7 / 3.1 | 77% / 1.5 / 3.2 |
+| Past prices at that base price | 80% / 2.4 / 4.0 | 77% / 2.4 / 4.0 | 87% / 0.8 / 4.8 | 78% / 0.8 / 3.1 | 83% / 0.8 / 4.0 |
+| Our model with mocks |  |  | 78% / 2.3 / 3.5 | 71% / 2.7 / 4.8 | 74% / 2.5 / 4.1 |
+
+**Past prices at that base price:** the shortest range that holds 80% of what players with about the same base price (under 50 lakh, 50 to under 100, 100 to under 200, 200 and up) went for in the earlier auctions of the same kind, mini or mega, as a multiple of the base price.
+
 ## Unsold, base price or war
 
 The forecast is the likeliest of the three outcomes: unsold with chance 1 − P(sold), base price with P(sold) · (1 − P(war | sold)), war with P(sold) · P(war | sold). There is no cut-off to tune. The mocks: unsold if no mock sold him, base price if the mock price is his base price, war if above.
@@ -132,7 +145,7 @@ The forecast is the likeliest of the three outcomes: unsold with chance 1 − P(
 
 ## How close simulated auctions are to the real ones
 
-Average over the simulated auctions, with the range that holds 80% of them. Prices in crore.
+Average over the simulated auctions, with the middle 80% of them (without the lowest and the highest tenth). Prices in crore.
 
 |  | 2025 simulated | 2025 real | 2026 simulated | 2026 real | 2027 simulated | 2027 real |
 |---|---|---|---|---|---|---|
@@ -306,7 +319,7 @@ At its middle value a team may or may not pay the base price, and the training r
 | Sold player ranked above unsold player (50% is guessing) | 60% | 70% |
 | Real bidders among our first three (by guessing) | 43% (38%) | 36% (32%) |
 | Buyer among our first three (by guessing) | 51% (41%) | 38% (34%) |
-| Real price inside our 80% range | 85% | 89% |
+| Real price inside our 80% range | 80% | 81% |
 | Ten dearest players, our average price / real | 36% | 55% |
 
 ## Appendix: what was learned, by the auction it was learned for
