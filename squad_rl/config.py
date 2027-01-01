@@ -47,12 +47,12 @@ class Reward:
 class Learn:
     envs: int = 512
     steps: int = 128                # lots per auction between two updates
-    updates: int = 150
-    epochs: int = 3
+    updates: int = 120
+    epochs: int = 4
     minibatches: int = 8
-    lr: float = 5e-4
+    lr: float = 1e-3
     gamma: float = 1.0              # an early lot matters as much as a late one
-    lam: float = 0.98
+    lam: float = 0.995              # the reward comes after hundreds of lots: 0.95 and 0.98 learned much less, 1.0 was unsteady
     clip: float = 0.2
     value_weight: float = 0.5
     entropy_choice: float = 0.01
