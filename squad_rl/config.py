@@ -13,6 +13,8 @@ class Rules:
     max_overseas: int = 8
     # "bar": a team joins a fight only if its highest bid clears the bar. "any": any second bidder starts one.
     fight_rule: str = "bar"
+    # Hard limits that keep our squad on the way to a complete one (actions.complete). Off: only the penalty teaches it.
+    keep_complete: bool = False
 
 
 @dataclass
@@ -40,7 +42,8 @@ class Score:
 class Reward:
     kappa: float = 1.0              # weight of the rivals' strength; 0 only builds our own squad
     beta: float | None = None       # None: 1 / spread of team Impact in trial auctions (reward.calibrate)
-    penalty: float | None = None    # M; None: twice the largest |D| of the trial auctions
+    penalty: float | None = None    # M; None: penalty_factor times the largest |D| of the trial auctions
+    penalty_factor: float = 2.0
 
 
 @dataclass

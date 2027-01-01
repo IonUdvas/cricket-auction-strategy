@@ -64,5 +64,5 @@ def calibrate(reward, scenario, seat, owner):
     if not (missing == 0).any():
         raise RuntimeError("no trial auction ended with a complete squad, so the penalty cannot be set")
     d = (ours - reward.cfg.reward.kappa * rivals)[missing == 0].abs().max()
-    reward.scale = Scale(beta, float(reward.cfg.reward.penalty or 2 * d))
+    reward.scale = Scale(beta, float(reward.cfg.reward.penalty or reward.cfg.reward.penalty_factor * d))
     return reward.scale

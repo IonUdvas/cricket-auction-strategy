@@ -2,7 +2,9 @@
 Proximal policy optimisation with a choice (pass, base price, bid) and a number (q).
 
 The reward comes once, at the end, and is not discounted. Auctions that end are replaced at once by new
-ones, so every update sees auctions of all stages. Lots on which we cannot bid are played but not learned from.
+ones, so every update sees auctions of all stages. The actor learns only from lots on which we can bid. The critic learns
+from all of them: a full squad that lacks a keeper waits hundreds of lots for its penalty, and only the critic's
+prediction on those lots carries it back to the bids that caused it.
 """
 
 import time
@@ -70,22 +72,24 @@ class Trainer:
         use = d["can"].nonzero()[:, 0]
         credit = d["credit"][use]
         goal = (d["worth"] + d["credit"])
-        mean, std = credit.mean(), credit.std() + 1e-8
+        mean, std = (credit.mean(), credit.std() + 1e-8) if len(use) > 1 else (0.0, 1.0)
         params = list(self.agent.parameters())
         stop, kl = not len(finished), torch.zeros(())           # before the first rewards there is nothing to learn a bid from
         for _ in range(self.c.epochs):
-            for ix in use[torch.randperm(len(use), device=use.device)].chunk(self.c.minibatches):
+            for ix in torch.randperm(len(goal), device=goal.device).chunk(self.c.minibatches):
+                can = d["can"][ix].float()
+                over = lambda x: (x * can).sum() / can.sum().clamp(min=1)
                 seen = {n: x[ix] for n, x in d["seen"].items()}
                 which, quantile = self.agent.choices(seen)
                 logp = self.agent.log_prob(which, quantile, d["choice"][ix], d["q"][ix])
                 change = logp - d["logp"][ix]
                 with torch.no_grad():
-                    kl = (change.exp() - 1 - change).mean()
+                    kl = over(change.exp() - 1 - change)
                 stop = stop or bool(kl > self.c.target_kl)
                 a = (d["credit"][ix] - mean) / std
                 ratio = change.exp()
-                gain = torch.minimum(ratio * a, ratio.clamp(1 - self.c.clip, 1 + self.c.clip) * a).mean()
-                spread = self.c.entropy_choice * which.entropy().mean() + self.c.entropy_quantile * (which.probs[:, 2].detach() * quantile.entropy()).mean()
+                gain = over(torch.minimum(ratio * a, ratio.clamp(1 - self.c.clip, 1 + self.c.clip) * a))
+                spread = over(self.c.entropy_choice * which.entropy() + self.c.entropy_quantile * which.probs[:, 2].detach() * quantile.entropy())
                 miss = torch.nn.functional.huber_loss(self.agent.worth(seen), goal[ix], delta=2.0)
                 loss = self.c.value_weight * miss - (0.0 if stop else gain + spread)
                 self.opt.zero_grad()
@@ -93,7 +97,7 @@ class Trainer:
                 torch.nn.utils.clip_grad_norm_(params, self.c.max_grad)
                 self.opt.step()
         self.lots += len(d["can"])
-        explained = 1 - (goal[use] - d["worth"][use]).var() / goal[use].var()
+        explained = 1 - d["credit"].var() / goal.var()
         row = dict(update=len(self.history) + 1, lots=self.lots, auctions=len(finished), reward=float(finished[:, 0].mean()) if len(finished) else float("nan"),
                    incomplete=float(finished[:, 1].mean()) if len(finished) else float("nan"), kl=float(kl), critic=float(explained),
                    choices=[round(float((d["choice"][use] == i).float().mean()), 3) for i in range(3)], q=float(d["q"][use][d["choice"][use] == 2].mean()),

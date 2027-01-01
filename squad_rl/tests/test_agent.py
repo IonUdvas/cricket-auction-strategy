@@ -63,6 +63,22 @@ def test_learning_moves_the_policy_and_repeats(parts):
     assert got[0] == got[1]
 
 
+def test_the_critic_learns_from_lots_on_which_we_cannot_bid(parts):
+    """A penalty at the end of an auction we could no longer bid in must reach the critic, or nothing can learn to avoid it."""
+    cfg = copy.deepcopy(parts[0])
+    cfg.learn.envs, cfg.learn.steps, cfg.learn.epochs, cfg.learn.minibatches = 4, 20, 1, 1
+    t = Trainer(*parts[1:4], Reward(parts[1], cfg), cfg, seed=0)
+    d, _ = t.collect()
+    d["can"][:] = False
+    d["credit"] = d["credit"] - 50.0
+    t.collect = lambda: (d, torch.zeros(1, 4))
+    seen = d["seen"]
+    critic, actor = t.agent.worth(seen).mean().item(), [p.clone() for p in t.agent.act.parameters()]
+    t.update()
+    assert t.agent.worth(seen).mean().item() < critic
+    assert all(torch.equal(a, b) for a, b in zip(actor, t.agent.act.parameters()))
+
+
 def test_unknown_settings_stop_the_run():
     import pytest
     with pytest.raises(KeyError):

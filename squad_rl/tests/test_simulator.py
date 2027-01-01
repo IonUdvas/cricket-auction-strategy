@@ -123,3 +123,21 @@ def test_penalty_is_below_every_complete_squad(parts):
     x = summary(e, r)
     bad = x["incomplete"] > 0
     assert x["D"][~bad].min() > -r.scale.penalty
+
+
+def test_hard_limits_keep_squads_complete(parts):
+    """With them, even a bidder that takes everybody, or nobody, ends with a squad that is complete or has no place or money wasted."""
+    base = copy.deepcopy(parts[0])
+    short = {}
+    for on in (False, True):
+        base.rules.keep_complete = on
+        e = run(parts, FixedQuantile(0.35), cfg=base, n=128)
+        short[on] = float(summary(e, Reward(parts[1], base, Scale(0.01, 500.0)))["incomplete"].mean())
+    assert short[True] < short[False] and short[True] < 0.02
+
+
+def test_fewest_players_still_needed():
+    from squad_rl.actions import still_needed
+    from squad_rl.config import Rules, Score
+    kinds = torch.tensor([[6.0, 5, 0, 1], [25, 0, 0, 0], [0, 0, 5, 1], [10, 3, 0, 0], [0, 0, 0, 0]])
+    assert still_needed(torch.tensor([18.0, 25, 18, 13, 0]), kinds, Rules(), Score()).tolist() == [0, 6, 0, 5, 18]
