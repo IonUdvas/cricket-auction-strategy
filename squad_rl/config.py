@@ -43,7 +43,7 @@ class Reward:
     kappa: float = 1.0              # weight of the rivals' strength; 0 only builds our own squad
     beta: float | None = None       # None: 1 / spread of team Impact in trial auctions (reward.calibrate)
     penalty: float | None = None    # M; None: penalty_factor times the largest |D| of the trial auctions
-    penalty_factor: float = 2.0
+    penalty_factor: float = 6.0     # 2 left up to 7% of mega squads incomplete, 20 was unsteady (README)
 
 
 @dataclass

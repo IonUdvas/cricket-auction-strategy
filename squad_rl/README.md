@@ -12,6 +12,7 @@ This folder stands alone. It imports nothing from the rest of the repository (a 
 | `config.py` | every setting | |
 | `scenario.py` | the facts of an auction: players, order, purses, squads | |
 | `impact.py` | Impact per ball and expected balls to a season value; the weak player | scenario |
+| `cape_impact.py` | those numbers for real players, from CAPE before each auction | the CAPE engine, outside this repository |
 | `valuation.py` | **interface** to the valuation model, and a table version of it | |
 | `rivals.py` | the hidden limits of the rivals | valuation |
 | `rules.py` | one sale: what a team can pay, the bar, the winner, the price | |
@@ -43,15 +44,19 @@ threads than cores they slow each other down many times over.
    team's purse, size, overseas players, players per kind and role, and who owns whom, so the model can be asked again
    after each sale. The curves must be the final ones, after the push. `tables.py` already reads the exported curves,
    but those do not move with the simulated squads.
-2. **Impact.** Give four numbers per player: batting and bowling Impact per ball, and balls faced and bowled per match,
-   up to the auction date. `impact.expected` pulls players with few matches towards their role's average.
-3. Call `build.build(cfg, pool=..., valuation=...)`.
+2. **Impact.** `cape_impact.py` makes the four numbers per player (Impact per ball and balls per match, batting and bowling)
+   for the 2022 to 2027 auctions. It needs one CAPE fit per auction, each on earlier matches only, and the private
+   ball-by-ball file. Its output stays out of the repository.
+3. `python -m squad_rl.train --results ... --steps ... --impact ...` trains on varied copies of the 2022 to 2024 auctions
+   and tests on 2025 to 2027. `build.build(cfg, pool, valuation)` takes any other pool and valuation.
 
 ## Switches for what is not decided
 
 | Setting | Now | Other choices |
 |---|---|---|
 | `rules.fight_rule` | `bar`: a team fights only above the bar | `any`: any second bidder raises the price |
+| `reward.penalty_factor` | 6 | M in multiples of the largest gap between complete squads |
+| `rules.keep_complete` | off | on: hard limits that keep our squad on the way to a complete one (`actions.complete`) |
 | `reward.kappa` | 1 | 0 only builds our own squad |
 | `score.playing` | 12 | 11, before the Impact Player rule |
 | `rivals.main_case` | false in training, mu and sigma vary | true: plain draws from the valuations |
@@ -79,22 +84,41 @@ valuation model, which do not move with the simulated squads):
 | At base price, with the bar / real | 45% / 45% | 53% / 66% | 52% / 58% | 41% / 42% | 50% / 65% | 44% / 59% |
 | At base price, without the bar | 12% | 21% | 19% | 16% | 25% | 24% |
 
-**First training runs, on made-up auctions only.** They show that the learner works, and nothing about real auctions.
-Two runs of 120 updates, about 24,000 auctions and 10 minutes each on two cores. D on 512 auctions not used in training:
+The 2024 shortfall (70% of the real money) comes from the valuations, not from playing whole auctions: the published forecast of
+one player at a time reaches only 63% there. Three players explain 51 of the 69 crore: Mitchell Starc, Pat Cummins and Daryl Mitchell.
 
-| | Mini | Mega | Mega squads left incomplete |
+**Training on real auctions.** Trained on varied copies of 2022 to 2024 and tested on 2025 to 2027, which it never saw: 1,024
+simulated auctions each, rivals at mu = 0 and sigma = 1. D is our Impact less the soft maximum of the rivals'. First / second run:
+
+| | 2025 mega | 2026 | 2027 |
 |---|---|---|---|
-| Ordinary bidder | -39 | -57 | 7% |
-| Always the median | 8 | 145 | 1% |
-| Rule of thumb on Impact | 87 | 222 | 8% |
-| Learned, first / second run | 154 / 127 | 349 / 278 | 9% / 13% |
+| Ordinary bidder | -21 | -11 | -23 |
+| Rule of thumb on Impact | 73 | 48 | 14 |
+| Learned, penalty factor 6 | 150 / 150 | 71 / 78 | 42 / 44 |
 
-The standard errors of the differences to the ordinary bidder are 3 to 8. Two things to keep in mind:
+The standard errors of the differences to the ordinary bidder are below 2. A run of 120 updates takes 29 minutes on one core.
 
-- The ordinary bidder is easy to beat. Its limit is a random draw that moves with the rivals' draws, so it often pays
-  most when everybody does. Even always bidding the median beats it. The rule of thumb is the fairer comparison.
-- The learned bidder too often ends a mega auction short when it always takes its likeliest choice. Drawing its choices
-  as in training, 0.4% to 6% of mega squads are incomplete.
+**Incomplete squads**, learned bidder, 2025 mega (at most 0.3% in the two mini auctions):
+
+| | First run | Second run | D |
+|---|---|---|---|
+| Penalty factor 2, as in the plan | 2.6% | 7.4% | 150 / 145 |
+| **Penalty factor 6** (now the default) | 0.3% | 1.0% | 150 / 150 |
+| Penalty factor 20 | 16.7% | 1.3% | 126 / 143 |
+| Factor 2 and hard limits (`rules.keep_complete`) | 0.1% | 0.1% | 158 / 153 |
+
+Runs made before the critic learned from every lot (commit cb315c8) are not comparable with these.
+
+**Read these gains with care.**
+
+- Everything is scored with Impact before the auction, the same number the agent buys on. It says little about a single season: among
+  kept and bought players with 60 balls or more, its rank agreement with that season's Impact is only 0.07 to 0.28.
+- In the 2025 test (penalty factor 6, first run) 46% of the agent's buys are players nobody bought in the real auction (28% in 2026, 72% in 2027), and those who were sold
+  cost it 2.1 crore on average against 4.8 in reality. Real teams may know something that Impact does not, and the valuations are
+  too low for some players.
+- CAPE does not adjust for the strength of a league, so players from weaker leagues may look too good.
+- For 2027 the ball-by-ball file ends on 31 May 2026, and 43 of the 313 players have no record under any name.
+- Rivals' curves do not move with the simulated squads yet.
 
 ## Not built yet
 
