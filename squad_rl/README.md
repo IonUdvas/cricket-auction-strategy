@@ -23,6 +23,7 @@ This folder stands alone. It imports nothing from the rest of the repository (a 
 | `policies.py` | bidders that do not learn | actions |
 | `agent.py`, `ppo.py` | the learned bidder and its training | all above |
 | `evaluate.py` | policies compared on the same auctions and draws | |
+| `season_result.py` | squads scored on what their players really did that season | cape_impact |
 | `standins.py` | made-up auctions, for tests | |
 | `tables.py` | real auctions from the valuation model's result files | |
 
@@ -33,6 +34,7 @@ pip install -r squad_rl/requirements.txt
 python -m pytest squad_rl/tests
 python -m squad_rl.train --updates 120 --out outputs/first_run
 python -m squad_rl.check_simulator --results <final-results/results> --steps <bid_increments.csv>
+python -m squad_rl.season_result --help
 ```
 
 Several runs on one machine must share the cores, for example `OMP_NUM_THREADS=2` each on four cores. With more
@@ -109,9 +111,27 @@ The standard errors of the differences to the ordinary bidder are below 2. A run
 
 Runs made before the critic learned from every lot (commit cb315c8) are not comparable with these.
 
+**Scored on the real season** (`season_result.py`, 512 auctions a year, never used in training). The 12 and the backups are the ones
+picked before the season; each player then brings his real balls and Impact of that IPL. A player who was signed and did not play
+brings nothing. For a player nobody signed there are two readings: he brings nothing and his place goes to the backups or a weak
+player, or he brings his expected balls at his Impact per ball in other T20 that year, less what players of both gain there. The first
+is harsh, the second generous. Gain in D of the learned bidder (mean of its two runs), with 95% ranges from drawing the
+matches of the season again 200 times:
+
+| Unsigned players | Against | 2025 | 2026 | Mean of both |
+|---|---|---|---|---|
+| bring nothing | ordinary bidder | 6 (-113 to 103) | 50 (-23 to 173) | 28 (-49 to 106) |
+| bring nothing | Impact rule | 3 (-148 to 132) | 48 (-41 to 152) | 26 (-57 to 109) |
+| play as elsewhere | ordinary bidder | 83 (-20 to 175) | 67 (-8 to 188) | 75 (10 to 153) |
+| play as elsewhere | Impact rule | 60 (-81 to 179) | 62 (-27 to 162) | 61 (-25 to 139) |
+
+Before the season the same gains were 171 and 77 (2025), 86 and 27 (2026). The Impact rule and the real squads are
+level with the ordinary bidder (within 24 of it in every case, ranges of 50 or more either way). In 2025 only 8.4 of the agent's
+12 played in the IPL, against 11.2 for the Impact rule, because 46% of its buys had gone unsold.
+
 **Read these gains with care.**
 
-- Everything is scored with Impact before the auction, the same number the agent buys on. It says little about a single season: among
+- The tables of training and penalties are scored with Impact before the auction, the same number the agent buys on. It says little about a single season: among
   kept and bought players with 60 balls or more, its rank agreement with that season's Impact is only 0.07 to 0.28.
 - In the 2025 test (penalty factor 6, first run) 46% of the agent's buys are players nobody bought in the real auction (28% in 2026, 72% in 2027), and those who were sold
   cost it 2.1 crore on average against 4.8 in reality. Real teams may know something that Impact does not, and the valuations are
@@ -122,4 +142,4 @@ Runs made before the critic learned from every lot (commit cb315c8) are not comp
 
 ## Not built yet
 
-Right to match, the trophy model, season results as a second judge, the other learners of the plan, and ten learning teams.
+Right to match, the trophy model, the other learners of the plan, and ten learning teams.
