@@ -13,8 +13,8 @@ class Rules:
     max_overseas: int = 8
     # "bar": a team joins a fight only if its highest bid clears the bar. "any": any second bidder starts one.
     fight_rule: str = "bar"
-    # Hard limits that keep our squad on the way to a complete one (actions.complete). Off: only the penalty teaches it.
-    keep_complete: bool = False
+    # Hard limits that keep our squad on the way to a complete one (actions.complete). False: only the penalty teaches it.
+    keep_complete: bool = True
 
 
 @dataclass
@@ -62,7 +62,7 @@ class Learn:
     entropy_quantile: float = 0.002
     max_grad: float = 0.5
     target_kl: float = 0.03
-    hidden: int = 128
+    hidden: int = 256               # 128 is twice as fast and only a little weaker (README)
     critic_sees_limits: bool = True     # training only; the actor never sees them
 
 

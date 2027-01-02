@@ -6,7 +6,8 @@ import pandas as pd
 import pytest
 import torch
 
-from squad_rl.season_result import SeasonScore, brought, elsewhere
+from squad_rl.real_season import brought, elsewhere
+from squad_rl.season_result import SeasonScore
 
 CFG = SimpleNamespace(balls=120, matches=14)
 WEAK = torch.zeros(1, 4, 4)

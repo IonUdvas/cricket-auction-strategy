@@ -115,10 +115,14 @@ def load(folder, cfg, years=(2022, 2023, 2024, 2025, 2026, 2027), steps=None, im
     return pool, TableValuation(pool, middle, spread, shared), real
 
 
-def varied(s, middle, spread, shared, g, drop=0.1, places=15.0, rate=0.04, price=0.2, purse=0.15):
+def varied(s, middle, spread, shared, g, drop=0.1, places=15.0, mix=0.5, level=0.015, price=0.2, purse=0.15):
     """
     A training copy of a real auction that is like it but not it, so that the agent cannot learn single players by heart:
     a tenth of the players for sale left out, the order shaken by about `places`, and noise on Impact, curves and purses.
+
+    The noise on Impact keeps its spread: a share `mix` of a player's distance from the average is his own luck instead, within his kind. Noise
+    added on top would fill the training auctions with stars that real ones do not have. Each copy also has its own level and
+    spread of Impact, so that the agent learns who is better than whom and not which number is good.
     """
     P, K, L = len(s.base), len(s.purse), int((s.owner == FOR_SALE).sum())
     z = lambda *shape: torch.randn(shape, generator=g)
@@ -127,7 +131,14 @@ def varied(s, middle, spread, shared, g, drop=0.1, places=15.0, rate=0.04, price
     at = torch.cat([order[keep[order]], torch.arange(L, P)])
     new = {n: getattr(s, n)[at] for n in ("base", "overseas", "kind", "roles", "owner", *IMPACT)}
     for n in ("bat", "bowl"):
-        new[f"{n}_rate"] = new[f"{n}_rate"] + rate * z(len(at))
+        x, w = new[f"{n}_rate"], new[f"{n}_balls"]              # by balls: a rate over few balls is wild and hardly counts
+        mean, sd = torch.zeros_like(x), torch.zeros_like(x)
+        for k in new["kind"].unique():
+            m = new["kind"] == k
+            mean[m] = (x[m] * w[m]).sum() / w[m].sum().clamp(min=1e-6)
+            sd[m] = ((x[m] - mean[m]) ** 2 * w[m]).sum().div(w[m].sum().clamp(min=1e-6)).sqrt()
+        own = (1 - mix ** 2) ** 0.5 * (x - mean) + mix * sd * z(len(at))
+        new[f"{n}_rate"] = mean + level * z(1) + torch.exp(0.15 * z(1)) * own
         new[f"{n}_balls"] = (new[f"{n}_balls"] * torch.exp(0.15 * z(len(at)))).clamp(max=24 if n == "bowl" else 60)
     out = Scenario(**new, purse=(s.purse * torch.exp(purse * z(K))).clamp(max=s.full_purse), full_purse=s.full_purse, mega=s.mega, bar=s.bar, steps=s.steps, name=f"{s.name} varied")
     return out, middle[at] + price * z(len(at), 1) + price * z(len(at), K), spread[at], shared[at]

@@ -19,7 +19,7 @@ import torch
 from squad_rl.actions import reading
 from squad_rl.agent import Agent, Learned
 from squad_rl.build import build
-from squad_rl.config import as_dict, load
+from squad_rl.config import as_dict, load, make
 from squad_rl.evaluate import compare, pick, play
 from squad_rl.policies import FixedQuantile, ImpactRule, Ordinary
 from squad_rl.ppo import Trainer
@@ -77,7 +77,7 @@ def report(agent, scale, unit, cfg, tests, n=512):
 def load_agent(path, cfg, widths):
     """(agent, scale, unit) of a finished run."""
     x = torch.load(path, weights_only=True)
-    agent = Agent(widths, cfg.learn)
+    agent = Agent(widths, make(x["config"]).learn)              # the size it was trained with
     agent.load_state_dict(x["agent"])
     return agent, Scale(**x["scale"]), torch.tensor(x["unit"])
 
